@@ -63,7 +63,7 @@ class DeviceSelector(ctk.CTkFrame):
         )
 
         self.save_button.pack(
-            fill="x", padx=15, pady=(5, 15)
+            fill="x", padx=15, pady=(5, 6)
         )
 
         self.status_label = ctk.CTkLabel(
@@ -85,7 +85,7 @@ class DeviceSelector(ctk.CTkFrame):
         ).pack(
             anchor="w",
             padx=15,
-            pady=(12, 3)
+            pady=(8, 2)
         )
 
         menu = ctk.CTkOptionMenu(

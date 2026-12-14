@@ -114,14 +114,14 @@ class AudioController(ctk.CTk):
             self.content,
             text="ChatGPT Controller",
             font=("Segoe UI", 26, "bold")
-        ).pack(pady=(25, 2))
+        ).pack(pady=(12, 0))
 
         ctk.CTkLabel(
             self.content,
             text="Audio & Screenshot Controller | V2.0",
             text_color="#9CA3AF",
             font=("Segoe UI", 12)
-        ).pack(pady=(0, 18))
+        ).pack(pady=(0, 6))
 
         self.status_label = ctk.CTkLabel(
             self.content,
@@ -130,7 +130,7 @@ class AudioController(ctk.CTk):
             font=("Segoe UI", 16, "bold")
         )
 
-        self.status_label.pack(pady=5)
+        self.status_label.pack(pady=2)
 
         frame = ctk.CTkFrame(
             self.content,
@@ -138,7 +138,7 @@ class AudioController(ctk.CTk):
             corner_radius=14
         )
 
-        frame.pack(fill="x", padx=25, pady=12)
+        frame.pack(fill="x", padx=25, pady=6)
 
         self.selector = DeviceSelector(frame)
         self.selector.pack(fill="x", padx=8, pady=8)
@@ -161,28 +161,38 @@ class AudioController(ctk.CTk):
         self.meter.pack(
             fill="x",
             padx=20,
-            pady=(8, 20)
+            pady=(6, 12)
         )
 
         self.meter.set(0)
 
         self.screenshot_panel = ScreenshotPanel(self.content)
-        self.screenshot_panel.pack(fill="x", padx=25, pady=10)
+        self.screenshot_panel.pack(fill="x", padx=25, pady=6)
 
         self.shortcuts = ShortcutManager(
             self, self.screenshot_panel
         )
 
+        # Lives inside the screenshot panel so it stays visible without
+        # scrolling on scaled (125%+) displays.
         self.shortcut_switch = ctk.CTkSwitch(
-            self.content,
+            self.screenshot_panel,
             text="Enable Numpad Shortcuts",
             command=self.toggle_shortcuts
         )
-        self.shortcut_switch.pack(pady=8)
+        self.shortcut_switch.pack(
+            pady=(4, 0),
+            before=self.screenshot_panel.status
+        )
+
+        # Start and Restore side by side to save vertical space.
+        buttons = ctk.CTkFrame(self.content, fg_color="transparent")
+        buttons.pack(fill="x", padx=25, pady=(6, 0))
+        buttons.grid_columnconfigure((0, 1), weight=1, uniform="buttons")
 
         self.start_button = ctk.CTkButton(
-            self.content,
-            text="START AUDIO SHARING",
+            buttons,
+            text="START SHARING",
             font=("Segoe UI", 13, "bold"),
             height=46,
             corner_radius=9,
@@ -191,15 +201,11 @@ class AudioController(ctk.CTk):
             command=self.start_sharing
         )
 
-        self.start_button.pack(
-            fill="x",
-            padx=25,
-            pady=(8, 5)
-        )
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 5))
 
         self.restore_button = ctk.CTkButton(
-            self.content,
-            text="RESTORE NORMAL AUDIO",
+            buttons,
+            text="RESTORE AUDIO",
             font=("Segoe UI", 13, "bold"),
             height=46,
             corner_radius=9,
@@ -208,11 +214,7 @@ class AudioController(ctk.CTk):
             command=self.restore_audio
         )
 
-        self.restore_button.pack(
-            fill="x",
-            padx=25,
-            pady=5
-        )
+        self.restore_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
 
         ctk.CTkLabel(
             self.content,
