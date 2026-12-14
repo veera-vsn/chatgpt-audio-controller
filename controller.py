@@ -1,4 +1,4 @@
-
+﻿
 import customtkinter as ctk
 import pyaudiowpatch as pyaudio
 import threading
@@ -9,6 +9,7 @@ from array import array
 from pycaw.pycaw import AudioUtilities
 from pycaw.constants import ERole
 from device_selector import DeviceSelector
+from screenshot_panel import ScreenshotPanel
 from audio_devices import get_audio_devices, get_default_device
 
 
@@ -37,7 +38,7 @@ class AudioController(ctk.CTk):
         super().__init__()
 
         self.title("ChatGPT Audio Controller")
-        self.geometry("520x720")
+        self.geometry("520x920")
         self.resizable(False, False)
         self.configure(fg_color="#111318")
 
@@ -73,7 +74,7 @@ class AudioController(ctk.CTk):
 
         ctk.CTkLabel(
             self,
-            text="Audio Controller | V1.1",
+            text="Audio & Screenshot Controller | V2.0",
             text_color="#9CA3AF",
             font=("Segoe UI", 12)
         ).pack(pady=(0, 18))
@@ -120,6 +121,9 @@ class AudioController(ctk.CTk):
         )
 
         self.meter.set(0)
+
+        self.screenshot_panel = ScreenshotPanel(self)
+        self.screenshot_panel.pack(fill="x", padx=25, pady=10)
 
         self.start_button = ctk.CTkButton(
             self,
@@ -552,4 +556,5 @@ if __name__ == "__main__":
 
     app = AudioController()
     app.mainloop()
+
 
