@@ -1,0 +1,4 @@
+﻿customtkinter
+PyAudioWPatch
+pycaw
+comtypes

@@ -1,0 +1,611 @@
+﻿
+import customtkinter as ctk
+import pyaudiowpatch as pyaudio
+import threading
+import json
+from pathlib import Path
+from array import array
+
+from pycaw.pycaw import AudioUtilities
+from pycaw.constants import ERole
+
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
+
+RATE = 48000
+CHANNELS = 2
+CHUNK = 1024
+
+SPEAKER_ID = (
+    "{0.0.0.00000000}."
+    "{41873960-640d-423f-a314-1c801873f638}"
+)
+
+MIC_ID = (
+    "{0.0.1.00000000}."
+    "{07c750b2-7ba4-42fe-83d6-8b516915a699}"
+)
+
+CABLE_ID = (
+    "{0.0.1.00000000}."
+    "{d0859fb5-4e75-4f86-a6dd-3880145007a8}"
+)
+
+ROLES = [
+    ERole.eConsole,
+    ERole.eMultimedia,
+    ERole.eCommunications
+]
+
+CONFIG_DIR = Path.home() / ".chatgpt-controller"
+CONFIG_DIR.mkdir(exist_ok=True)
+
+CONFIG_FILE = CONFIG_DIR / "audio_settings.json"
+
+
+class AudioController(ctk.CTk):
+
+    def __init__(self):
+        super().__init__()
+
+        self.title("ChatGPT Audio Controller")
+        self.geometry("420x500")
+        self.resizable(False, False)
+        self.configure(fg_color="#111318")
+
+        self.stop_event = threading.Event()
+        self.worker = None
+        self.level = 0
+        self.status = "Standby"
+        self.restoring = False
+        self.closing = False
+        self.profile_changed = False
+
+        self.build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.close_app)
+
+        if CONFIG_FILE.exists():
+            self.profile_changed = True
+            self.restore_devices()
+
+        self.update_ui()
+
+    # --------------------------------------------------
+    # GUI
+    # --------------------------------------------------
+
+    def build_ui(self):
+
+        ctk.CTkLabel(
+            self,
+            text="ChatGPT Controller",
+            font=("Segoe UI", 26, "bold")
+        ).pack(pady=(25, 2))
+
+        ctk.CTkLabel(
+            self,
+            text="Audio Controller | V1.0",
+            text_color="#9CA3AF",
+            font=("Segoe UI", 12)
+        ).pack(pady=(0, 18))
+
+        self.status_label = ctk.CTkLabel(
+            self,
+            text="Standby",
+            text_color="#9CA3AF",
+            font=("Segoe UI", 16, "bold")
+        )
+
+        self.status_label.pack(pady=5)
+
+        frame = ctk.CTkFrame(
+            self,
+            fg_color="#20232B",
+            corner_radius=14
+        )
+
+        frame.pack(fill="x", padx=25, pady=12)
+
+        ctk.CTkLabel(
+            frame,
+            text="Audio Source",
+            text_color="#9CA3AF"
+        ).pack(pady=(15, 0))
+
+        ctk.CTkLabel(
+            frame,
+            text="Realtek Speakers",
+            font=("Segoe UI", 16, "bold")
+        ).pack()
+
+        ctk.CTkFrame(
+            frame,
+            height=1,
+            fg_color="#393D46"
+        ).pack(fill="x", padx=20, pady=12)
+
+        ctk.CTkLabel(
+            frame,
+            text="Audio Destination",
+            text_color="#9CA3AF"
+        ).pack()
+
+        ctk.CTkLabel(
+            frame,
+            text="VB-CABLE",
+            font=("Segoe UI", 16, "bold")
+        ).pack()
+
+        ctk.CTkFrame(
+            frame,
+            height=1,
+            fg_color="#393D46"
+        ).pack(fill="x", padx=20, pady=12)
+
+        self.level_label = ctk.CTkLabel(
+            frame,
+            text="Live Audio Level: 0%",
+            text_color="#9CA3AF"
+        )
+
+        self.level_label.pack()
+
+        self.meter = ctk.CTkProgressBar(
+            frame,
+            progress_color="#22C55E",
+            fg_color="#393D46",
+            height=9
+        )
+
+        self.meter.pack(
+            fill="x",
+            padx=20,
+            pady=(8, 20)
+        )
+
+        self.meter.set(0)
+
+        self.start_button = ctk.CTkButton(
+            self,
+            text="START AUDIO SHARING",
+            font=("Segoe UI", 13, "bold"),
+            height=46,
+            corner_radius=9,
+            fg_color="#15803D",
+            hover_color="#166534",
+            command=self.start_sharing
+        )
+
+        self.start_button.pack(
+            fill="x",
+            padx=25,
+            pady=(8, 5)
+        )
+
+        self.restore_button = ctk.CTkButton(
+            self,
+            text="RESTORE NORMAL AUDIO",
+            font=("Segoe UI", 13, "bold"),
+            height=46,
+            corner_radius=9,
+            fg_color="#B91C1C",
+            hover_color="#991B1B",
+            command=self.restore_audio
+        )
+
+        self.restore_button.pack(
+            fill="x",
+            padx=25,
+            pady=5
+        )
+
+        ctk.CTkLabel(
+            self,
+            text="Authorised audio sharing only",
+            text_color="#6B7280",
+            font=("Segoe UI", 11)
+        ).pack(pady=5)
+
+    # --------------------------------------------------
+    # Windows audio configuration
+    # --------------------------------------------------
+
+    def backup_devices(self):
+
+        if CONFIG_FILE.exists():
+            raise RuntimeError(
+                "Restore the previous audio profile first."
+            )
+
+        enum = AudioUtilities.GetDeviceEnumerator()
+
+        settings = {}
+
+        for flow in (0, 1):
+            for role in range(3):
+
+                device = enum.GetDefaultAudioEndpoint(
+                    flow,
+                    role
+                )
+
+                settings[f"{flow}_{role}"] = device.GetId()
+
+        temp_file = CONFIG_FILE.with_suffix(".tmp")
+
+        temp_file.write_text(
+            json.dumps(settings, indent=4),
+            encoding="utf-8"
+        )
+
+        temp_file.replace(CONFIG_FILE)
+
+    def configure_sharing(self):
+
+        self.backup_devices()
+        self.profile_changed = True
+
+        AudioUtilities.SetDefaultDevice(
+            SPEAKER_ID,
+            roles=ROLES
+        )
+
+        # Virtual microphone for regular audio input.
+        AudioUtilities.SetDefaultDevice(
+            CABLE_ID,
+            roles=[
+                ERole.eConsole,
+                ERole.eMultimedia
+            ]
+        )
+
+        # Physical microphone remains available
+        # as the communications microphone.
+        AudioUtilities.SetDefaultDevice(
+            MIC_ID,
+            roles=[
+                ERole.eCommunications
+            ]
+        )
+
+    def restore_devices(self):
+
+        try:
+
+            if CONFIG_FILE.exists():
+
+                settings = json.loads(
+                    CONFIG_FILE.read_text(
+                        encoding="utf-8"
+                    )
+                )
+
+                for flow in (0, 1):
+                    for role in range(3):
+
+                        device_id = settings[
+                            f"{flow}_{role}"
+                        ]
+
+                        AudioUtilities.SetDefaultDevice(
+                            device_id,
+                            roles=[ROLES[role]]
+                        )
+
+                CONFIG_FILE.unlink()
+
+            else:
+
+                AudioUtilities.SetDefaultDevice(
+                    SPEAKER_ID,
+                    roles=ROLES
+                )
+
+                AudioUtilities.SetDefaultDevice(
+                    MIC_ID,
+                    roles=ROLES
+                )
+
+            self.profile_changed = False
+            self.status = "Normal Audio Restored"
+
+            return True
+
+        except Exception as e:
+
+            self.status = f"Restore error: {e}"
+            return False
+
+    # --------------------------------------------------
+    # Audio device detection
+    # --------------------------------------------------
+
+    def find_devices(self, p):
+
+        wasapi = p.get_host_api_info_by_type(
+            pyaudio.paWASAPI
+        )
+
+        source = None
+        target = None
+
+        for i in range(p.get_device_count()):
+
+            device = p.get_device_info_by_index(i)
+
+            if device["hostApi"] != wasapi["index"]:
+                continue
+
+            name = device["name"].lower()
+
+            if (
+                device.get("isLoopbackDevice")
+                and "realtek" in name
+                and "speakers" in name
+            ):
+                source = i
+
+            if (
+                "cable input" in name
+                and "16ch" not in name
+                and device["maxOutputChannels"] >= 2
+                and not device.get("isLoopbackDevice")
+            ):
+                target = i
+
+        if source is None or target is None:
+
+            raise RuntimeError(
+                "Realtek Speakers or VB-CABLE not found."
+            )
+
+        return source, target
+
+    # --------------------------------------------------
+    # Start audio sharing
+    # --------------------------------------------------
+
+    def start_sharing(self):
+
+        if self.worker and self.worker.is_alive():
+            return
+
+        if self.restoring or self.profile_changed:
+            return
+
+        self.status = "Configuring Audio"
+
+        try:
+
+            self.configure_sharing()
+
+            self.stop_event.clear()
+
+            self.status = "Connecting"
+
+            self.worker = threading.Thread(
+                target=self.audio_worker,
+                daemon=True
+            )
+
+            self.worker.start()
+
+        except Exception as e:
+
+            error = str(e)
+
+            if self.profile_changed:
+                restored = self.restore_devices()
+            else:
+                restored = True
+
+            if restored:
+                self.status = f"Error: {error}"
+
+    # --------------------------------------------------
+    # Audio bridge
+    # --------------------------------------------------
+
+    def audio_worker(self):
+
+        p = None
+        source = None
+        target = None
+
+        try:
+
+            p = pyaudio.PyAudio()
+
+            source_id, target_id = self.find_devices(p)
+
+            source = p.open(
+                format=pyaudio.paInt16,
+                channels=CHANNELS,
+                rate=RATE,
+                input=True,
+                input_device_index=source_id,
+                frames_per_buffer=CHUNK
+            )
+
+            target = p.open(
+                format=pyaudio.paInt16,
+                channels=CHANNELS,
+                rate=RATE,
+                output=True,
+                output_device_index=target_id,
+                frames_per_buffer=CHUNK
+            )
+
+            self.status = "Audio Sharing Active"
+
+            while not self.stop_event.is_set():
+
+                data = source.read(
+                    CHUNK,
+                    exception_on_overflow=False
+                )
+
+                target.write(data)
+
+                samples = array("h", data)
+
+                peak = max(
+                    map(abs, samples),
+                    default=0
+                )
+
+                self.level = min(
+                    peak / 32768,
+                    1.0
+                )
+
+        except Exception as e:
+
+            self.status = f"Error: {e}"
+
+        finally:
+
+            for stream in (source, target):
+
+                if stream is not None:
+
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except Exception:
+                        pass
+
+            if p is not None:
+                p.terminate()
+
+            self.level = 0
+
+            if not self.status.startswith("Error"):
+                self.status = "Audio Stopped"
+
+    # --------------------------------------------------
+    # Restore normal audio
+    # --------------------------------------------------
+
+    def restore_audio(self):
+
+        if self.restoring:
+            return
+
+        self.restoring = True
+        self.status = "Restoring Normal Audio"
+        self.stop_event.set()
+
+        self.wait_for_restore()
+
+    def wait_for_restore(self):
+
+        if self.worker and self.worker.is_alive():
+
+            self.after(
+                100,
+                self.wait_for_restore
+            )
+
+            return
+
+        self.worker = None
+        self.level = 0
+
+        restored = self.restore_devices()
+
+        self.restoring = False
+
+        if self.closing and restored:
+            self.destroy()
+
+        elif self.closing:
+            self.closing = False
+
+    # --------------------------------------------------
+    # Update GUI
+    # --------------------------------------------------
+
+    def update_ui(self):
+
+        active = (
+            self.worker is not None
+            and self.worker.is_alive()
+        )
+
+        if (
+            not active
+            and self.profile_changed
+            and self.status.startswith("Error")
+            and not self.restoring
+        ):
+
+            error = self.status
+
+            if self.restore_devices():
+                self.status = error
+
+        self.meter.set(self.level)
+
+        self.level_label.configure(
+            text=f"Live Audio Level: {int(self.level * 100)}%"
+        )
+
+        if self.status == "Audio Sharing Active":
+            color = "#22C55E"
+
+        elif self.status.startswith(("Error", "Restore error")):
+            color = "#EF4444"
+
+        elif self.status == "Normal Audio Restored":
+            color = "#22C55E"
+
+        else:
+            color = "#9CA3AF"
+
+        self.status_label.configure(
+            text=self.status,
+            text_color=color,
+            wraplength=360
+        )
+
+        self.start_button.configure(
+            state=(
+                "disabled"
+                if active or self.restoring or self.profile_changed
+                else "normal"
+            )
+        )
+
+        self.restore_button.configure(
+            state=(
+                "disabled"
+                if self.restoring
+                else "normal"
+            )
+        )
+
+        self.after(80, self.update_ui)
+
+    # --------------------------------------------------
+    # Application shutdown
+    # --------------------------------------------------
+
+    def close_app(self):
+
+        if not self.profile_changed and not (
+            self.worker and self.worker.is_alive()
+        ):
+            self.destroy()
+            return
+
+        self.closing = True
+        self.restore_audio()
+
+
+if __name__ == "__main__":
+
+    app = AudioController()
+    app.mainloop()
+
