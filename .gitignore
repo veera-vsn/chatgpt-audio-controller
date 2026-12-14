@@ -11,3 +11,5 @@ compiler/
 audio_settings.json
 *backup*.py
 *before_cleanup*.py
+
+screenshot_test.png
