@@ -2,7 +2,9 @@
 import customtkinter as ctk
 import pyaudiowpatch as pyaudio
 import threading
+import time
 import json
+import winreg
 from pathlib import Path
 from array import array
 
@@ -31,6 +33,41 @@ CONFIG_DIR = Path.home() / ".chatgpt-controller"
 CONFIG_DIR.mkdir(exist_ok=True)
 
 CONFIG_FILE = CONFIG_DIR / "audio_settings.json"
+
+# Windows "Communications activity" setting (Sound > Communications tab).
+# When an app opens a communications microphone (e.g. pressing the mic button
+# in ChatGPT), Windows lowers all other sounds by 80% by default, which also
+# lowers the loopback audio sent to ChatGPT. 3 = "Do nothing".
+DUCKING_KEY = r"Software\Microsoft\Multimedia\Audio"
+DUCKING_VALUE = "UserDuckingPreference"
+DUCKING_DO_NOTHING = 3
+
+
+def get_ducking_preference():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, DUCKING_KEY) as key:
+            return winreg.QueryValueEx(key, DUCKING_VALUE)[0]
+    except FileNotFoundError:
+        return None
+
+
+def set_ducking_preference(value):
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, DUCKING_KEY) as key:
+        if value is None:
+            try:
+                winreg.DeleteValue(key, DUCKING_VALUE)
+            except FileNotFoundError:
+                pass
+        else:
+            winreg.SetValueEx(key, DUCKING_VALUE, 0, winreg.REG_DWORD, value)
+
+
+def get_active_device_ids():
+    return {
+        device.id
+        for device in AudioUtilities.GetAllDevices()
+        if getattr(device.state, "value", device.state) == 1
+    }
 
 
 class AudioController(ctk.CTk):
@@ -209,6 +246,8 @@ class AudioController(ctk.CTk):
 
                 settings[f"{flow}_{role}"] = device.GetId()
 
+        settings["ducking"] = get_ducking_preference()
+
         temp_file = CONFIG_FILE.with_suffix(".tmp")
 
         temp_file.write_text(
@@ -258,6 +297,9 @@ class AudioController(ctk.CTk):
             ]
         )
 
+        # Stop Windows lowering the shared audio when ChatGPT opens the mic.
+        set_ducking_preference(DUCKING_DO_NOTHING)
+
     def restore_devices(self):
 
         try:
@@ -270,6 +312,8 @@ class AudioController(ctk.CTk):
                     )
                 )
 
+                active_ids = get_active_device_ids()
+
                 for flow in (0, 1):
                     for role in range(3):
 
@@ -277,10 +321,18 @@ class AudioController(ctk.CTk):
                             f"{flow}_{role}"
                         ]
 
+                        # A device unplugged since the backup can't be
+                        # restored; skip it instead of locking the app.
+                        if device_id not in active_ids:
+                            continue
+
                         AudioUtilities.SetDefaultDevice(
                             device_id,
                             roles=[ROLES[role]]
                         )
+
+                if "ducking" in settings:
+                    set_ducking_preference(settings["ducking"])
 
                 CONFIG_FILE.unlink()
 
@@ -401,6 +453,14 @@ class AudioController(ctk.CTk):
 
             while not self.stop_event.is_set():
 
+                # WASAPI loopback delivers no data while nothing is playing,
+                # so a blocking read() would hang and Restore/Close would
+                # never finish. Only read once a full chunk is available.
+                if source.get_read_available() < CHUNK:
+                    self.level = 0
+                    time.sleep(0.005)
+                    continue
+
                 data = source.read(
                     CHUNK,
                     exception_on_overflow=False
@@ -481,7 +541,9 @@ class AudioController(ctk.CTk):
             self.destroy()
 
         elif self.closing:
+            # Close was cancelled; close_app() already disabled shortcuts.
             self.closing = False
+            self.shortcut_switch.deselect()
 
     # --------------------------------------------------
     # Update GUI
