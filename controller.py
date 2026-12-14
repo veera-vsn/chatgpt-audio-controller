@@ -1,4 +1,4 @@
-﻿
+
 import customtkinter as ctk
 import pyaudiowpatch as pyaudio
 import threading
@@ -8,6 +8,8 @@ from array import array
 
 from pycaw.pycaw import AudioUtilities
 from pycaw.constants import ERole
+from device_selector import DeviceSelector
+from audio_devices import get_audio_devices, get_default_device
 
 
 ctk.set_appearance_mode("dark")
@@ -16,21 +18,6 @@ ctk.set_default_color_theme("blue")
 RATE = 48000
 CHANNELS = 2
 CHUNK = 1024
-
-SPEAKER_ID = (
-    "{0.0.0.00000000}."
-    "{41873960-640d-423f-a314-1c801873f638}"
-)
-
-MIC_ID = (
-    "{0.0.1.00000000}."
-    "{07c750b2-7ba4-42fe-83d6-8b516915a699}"
-)
-
-CABLE_ID = (
-    "{0.0.1.00000000}."
-    "{d0859fb5-4e75-4f86-a6dd-3880145007a8}"
-)
 
 ROLES = [
     ERole.eConsole,
@@ -50,7 +37,7 @@ class AudioController(ctk.CTk):
         super().__init__()
 
         self.title("ChatGPT Audio Controller")
-        self.geometry("420x500")
+        self.geometry("520x720")
         self.resizable(False, False)
         self.configure(fg_color="#111318")
 
@@ -69,6 +56,7 @@ class AudioController(ctk.CTk):
             self.profile_changed = True
             self.restore_devices()
 
+        self.selector.refresh_devices()
         self.update_ui()
 
     # --------------------------------------------------
@@ -85,7 +73,7 @@ class AudioController(ctk.CTk):
 
         ctk.CTkLabel(
             self,
-            text="Audio Controller | V1.0",
+            text="Audio Controller | V1.1",
             text_color="#9CA3AF",
             font=("Segoe UI", 12)
         ).pack(pady=(0, 18))
@@ -107,41 +95,8 @@ class AudioController(ctk.CTk):
 
         frame.pack(fill="x", padx=25, pady=12)
 
-        ctk.CTkLabel(
-            frame,
-            text="Audio Source",
-            text_color="#9CA3AF"
-        ).pack(pady=(15, 0))
-
-        ctk.CTkLabel(
-            frame,
-            text="Realtek Speakers",
-            font=("Segoe UI", 16, "bold")
-        ).pack()
-
-        ctk.CTkFrame(
-            frame,
-            height=1,
-            fg_color="#393D46"
-        ).pack(fill="x", padx=20, pady=12)
-
-        ctk.CTkLabel(
-            frame,
-            text="Audio Destination",
-            text_color="#9CA3AF"
-        ).pack()
-
-        ctk.CTkLabel(
-            frame,
-            text="VB-CABLE",
-            font=("Segoe UI", 16, "bold")
-        ).pack()
-
-        ctk.CTkFrame(
-            frame,
-            height=1,
-            fg_color="#393D46"
-        ).pack(fill="x", padx=20, pady=12)
+        self.selector = DeviceSelector(frame)
+        self.selector.pack(fill="x", padx=8, pady=8)
 
         self.level_label = ctk.CTkLabel(
             frame,
@@ -243,17 +198,29 @@ class AudioController(ctk.CTk):
 
     def configure_sharing(self):
 
+        selected = self.selector.get_selected_devices()
+        speakers, microphones, cables = get_audio_devices()
+        for key, devices in (("speaker_id", speakers),
+                             ("mic_id", microphones),
+                             ("cable_id", cables)):
+            if selected[key] not in devices.values():
+                raise RuntimeError("Selected device unavailable; refresh devices.")
+        cable_name = next(name for name, endpoint in cables.items()
+                          if endpoint == selected["cable_id"])
+        if "16ch" in cable_name.lower() or "vb-audio virtual cable" not in cable_name.lower():
+            raise RuntimeError("Select standard VB-CABLE Output.")
+        self.selected = selected
         self.backup_devices()
         self.profile_changed = True
 
         AudioUtilities.SetDefaultDevice(
-            SPEAKER_ID,
+            self.selected["speaker_id"],
             roles=ROLES
         )
 
         # Virtual microphone for regular audio input.
         AudioUtilities.SetDefaultDevice(
-            CABLE_ID,
+            self.selected["cable_id"],
             roles=[
                 ERole.eConsole,
                 ERole.eMultimedia
@@ -263,7 +230,7 @@ class AudioController(ctk.CTk):
         # Physical microphone remains available
         # as the communications microphone.
         AudioUtilities.SetDefaultDevice(
-            MIC_ID,
+            self.selected["mic_id"],
             roles=[
                 ERole.eCommunications
             ]
@@ -295,18 +262,6 @@ class AudioController(ctk.CTk):
 
                 CONFIG_FILE.unlink()
 
-            else:
-
-                AudioUtilities.SetDefaultDevice(
-                    SPEAKER_ID,
-                    roles=ROLES
-                )
-
-                AudioUtilities.SetDefaultDevice(
-                    MIC_ID,
-                    roles=ROLES
-                )
-
             self.profile_changed = False
             self.status = "Normal Audio Restored"
 
@@ -323,44 +278,25 @@ class AudioController(ctk.CTk):
 
     def find_devices(self, p):
 
-        wasapi = p.get_host_api_info_by_type(
-            pyaudio.paWASAPI
-        )
-
-        source = None
-        target = None
-
+        # Default playback has already been set to the selected endpoint.
+        source = p.get_default_wasapi_loopback()
+        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+        targets = []
         for i in range(p.get_device_count()):
-
             device = p.get_device_info_by_index(i)
-
             if device["hostApi"] != wasapi["index"]:
                 continue
-
             name = device["name"].lower()
-
-            if (
-                device.get("isLoopbackDevice")
-                and "realtek" in name
-                and "speakers" in name
-            ):
-                source = i
-
-            if (
-                "cable input" in name
-                and "16ch" not in name
-                and device["maxOutputChannels"] >= 2
-                and not device.get("isLoopbackDevice")
-            ):
-                target = i
-
-        if source is None or target is None:
-
-            raise RuntimeError(
-                "Realtek Speakers or VB-CABLE not found."
-            )
-
-        return source, target
+            if ("cable input" in name and "vb-audio virtual cable" in name
+                    and "16ch" not in name
+                    and device["maxOutputChannels"] >= CHANNELS
+                    and not device.get("isLoopbackDevice")):
+                targets.append(i)
+        if len(targets) != 1:
+            raise RuntimeError("Expected exactly one standard VB-CABLE Input.")
+        if source["maxInputChannels"] < CHANNELS:
+            raise RuntimeError("Selected playback device does not support stereo capture.")
+        return source["index"], targets[0]
 
     # --------------------------------------------------
     # Start audio sharing
@@ -379,6 +315,8 @@ class AudioController(ctk.CTk):
         try:
 
             self.configure_sharing()
+            if get_default_device(0) != self.selected["speaker_id"]:
+                raise RuntimeError("Windows did not switch playback to the selected device.")
 
             self.stop_event.clear()
 
@@ -545,6 +483,12 @@ class AudioController(ctk.CTk):
 
             if self.restore_devices():
                 self.status = error
+
+        locked = active or self.restoring or self.profile_changed
+        for widget in (self.selector.speaker_menu, self.selector.mic_menu,
+                       self.selector.cable_menu, self.selector.refresh_button,
+                       self.selector.save_button):
+            widget.configure(state="disabled" if locked else "normal")
 
         self.meter.set(self.level)
 
