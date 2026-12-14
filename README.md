@@ -70,7 +70,6 @@ Start-Process .\mic_hotkey.ahk
 
 Supported shortcuts inside the ChatGPT desktop application:
 
-- Shift + 1
 - Shift + Numpad 1
 - Ctrl + Shift + D (native ChatGPT shortcut)
 

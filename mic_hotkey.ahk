@@ -3,7 +3,6 @@
 
 #HotIf WinActive("ChatGPT")
 
-+1::Send("^+d")
 +Numpad1::Send("^+d")
 +NumpadEnd::Send("^+d")
 NumpadEnd::Send("^+d")
