@@ -10,6 +10,7 @@ from pycaw.pycaw import AudioUtilities
 from pycaw.constants import ERole
 from device_selector import DeviceSelector
 from screenshot_panel import ScreenshotPanel
+from shortcut_manager import ShortcutManager
 from audio_devices import get_audio_devices, get_default_device
 
 
@@ -38,8 +39,8 @@ class AudioController(ctk.CTk):
         super().__init__()
 
         self.title("ChatGPT Audio Controller")
-        self.geometry("520x920")
-        self.resizable(False, False)
+        self.geometry("520x760")
+        self.resizable(True, True)
         self.configure(fg_color="#111318")
 
         self.stop_event = threading.Event()
@@ -65,22 +66,28 @@ class AudioController(ctk.CTk):
     # --------------------------------------------------
 
     def build_ui(self):
+        self.content = ctk.CTkScrollableFrame(
+            self,
+            fg_color="transparent"
+        )
+        self.content.pack(fill="both", expand=True)
+
 
         ctk.CTkLabel(
-            self,
+            self.content,
             text="ChatGPT Controller",
             font=("Segoe UI", 26, "bold")
         ).pack(pady=(25, 2))
 
         ctk.CTkLabel(
-            self,
+            self.content,
             text="Audio & Screenshot Controller | V2.0",
             text_color="#9CA3AF",
             font=("Segoe UI", 12)
         ).pack(pady=(0, 18))
 
         self.status_label = ctk.CTkLabel(
-            self,
+            self.content,
             text="Standby",
             text_color="#9CA3AF",
             font=("Segoe UI", 16, "bold")
@@ -89,7 +96,7 @@ class AudioController(ctk.CTk):
         self.status_label.pack(pady=5)
 
         frame = ctk.CTkFrame(
-            self,
+            self.content,
             fg_color="#20232B",
             corner_radius=14
         )
@@ -122,11 +129,22 @@ class AudioController(ctk.CTk):
 
         self.meter.set(0)
 
-        self.screenshot_panel = ScreenshotPanel(self)
+        self.screenshot_panel = ScreenshotPanel(self.content)
         self.screenshot_panel.pack(fill="x", padx=25, pady=10)
 
+        self.shortcuts = ShortcutManager(
+            self, self.screenshot_panel
+        )
+
+        self.shortcut_switch = ctk.CTkSwitch(
+            self.content,
+            text="Enable Numpad Shortcuts",
+            command=self.toggle_shortcuts
+        )
+        self.shortcut_switch.pack(pady=8)
+
         self.start_button = ctk.CTkButton(
-            self,
+            self.content,
             text="START AUDIO SHARING",
             font=("Segoe UI", 13, "bold"),
             height=46,
@@ -143,7 +161,7 @@ class AudioController(ctk.CTk):
         )
 
         self.restore_button = ctk.CTkButton(
-            self,
+            self.content,
             text="RESTORE NORMAL AUDIO",
             font=("Segoe UI", 13, "bold"),
             height=46,
@@ -160,7 +178,7 @@ class AudioController(ctk.CTk):
         )
 
         ctk.CTkLabel(
-            self,
+            self.content,
             text="Authorised audio sharing only",
             text_color="#6B7280",
             font=("Segoe UI", 11)
@@ -540,7 +558,14 @@ class AudioController(ctk.CTk):
     # Application shutdown
     # --------------------------------------------------
 
+    def toggle_shortcuts(self):
+        if self.shortcut_switch.get():
+            self.shortcuts.enable()
+        else:
+            self.shortcuts.disable()
+
     def close_app(self):
+        self.shortcuts.disable()
 
         if not self.profile_changed and not (
             self.worker and self.worker.is_alive()
@@ -556,5 +581,8 @@ if __name__ == "__main__":
 
     app = AudioController()
     app.mainloop()
+
+
+
 
 
