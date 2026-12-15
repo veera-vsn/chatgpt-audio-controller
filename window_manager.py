@@ -10,6 +10,7 @@ import json
 import os
 import queue
 import threading
+import time
 from ctypes import wintypes
 from pathlib import Path
 
@@ -40,6 +41,10 @@ _PROTOTYPES = {
         "ShowWindow": (wintypes.BOOL, [wintypes.HWND, ctypes.c_int]),
         "GetForegroundWindow": (wintypes.HWND, []),
         "SetForegroundWindow": (wintypes.BOOL, [wintypes.HWND]),
+        "BringWindowToTop": (wintypes.BOOL, [wintypes.HWND]),
+        "GetShellWindow": (wintypes.HWND, []),
+        "AttachThreadInput": (
+            wintypes.BOOL, [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]),
         "RegisterHotKey": (
             wintypes.BOOL,
             [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]),
@@ -210,6 +215,157 @@ def find_visible_chatgpt_window():
     return found[0] if found else None
 
 
+def force_foreground(hwnd):
+    """Brings a window to the front and gives it keyboard focus.
+
+    Windows only lets the app that owns the foreground change it, so this
+    briefly attaches to the current foreground thread's input. Returns
+    True only if the window really is in the foreground afterwards.
+    """
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+
+    foreground = user32.GetForegroundWindow()
+    current_thread = kernel32.GetCurrentThreadId()
+    foreground_thread = (
+        user32.GetWindowThreadProcessId(foreground, None)
+        if foreground else 0
+    )
+
+    attached = bool(
+        foreground_thread
+        and foreground_thread != current_thread
+        and user32.AttachThreadInput(current_thread, foreground_thread, True)
+    )
+
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(current_thread, foreground_thread, False)
+
+    return user32.GetForegroundWindow() == hwnd
+
+
+# Chromium apps such as ChatGPT stop accepting keystrokes if they are hidden
+# while focused and then shown again: Windows still reports them as the
+# focused window, so they never get a fresh "activated" message. These
+# helpers make sure focus really moves away on hide and really comes back.
+
+def hide_window(hwnd):
+    """Hides a window; if it had focus, hands focus to the desktop so the
+    app sees itself lose focus properly."""
+    had_focus = user32.GetForegroundWindow() == hwnd
+    user32.ShowWindow(hwnd, SW_HIDE)
+
+    if had_focus:
+        force_foreground(user32.GetShellWindow())
+
+
+def reactivate(hwnd):
+    """Gives a window a genuine fresh activation (desktop, then back), so a
+    Chromium window that stopped taking keys accepts them again."""
+    force_foreground(user32.GetShellWindow())
+    time.sleep(0.03)
+    return force_foreground(hwnd)
+
+
+# --------------------------------------------------
+# ChatGPT message box (UI Automation)
+# --------------------------------------------------
+
+# Bringing ChatGPT to the front does not always put the text cursor in its
+# message box: depending on what happened before (e.g. a hide / show), focus
+# can land on the page itself, and Ctrl+V / Enter then go nowhere. UI
+# Automation lets us find the message box and focus it directly.
+
+_uia = None
+_uia_module = None
+
+
+def _get_uia():
+    global _uia, _uia_module
+
+    if _uia is None:
+        import comtypes.client
+
+        try:
+            from comtypes.gen import UIAutomationClient as module
+        except ImportError:
+            module = comtypes.client.GetModule("UIAutomationCore.dll")
+
+        _uia = comtypes.client.CreateObject(
+            module.CUIAutomation, interface=module.IUIAutomation)
+        _uia_module = module
+
+    return _uia, _uia_module
+
+
+def _text_field_focused(uia, module, pid):
+    try:
+        element = uia.GetFocusedElement()
+        return (
+            element.CurrentProcessId == pid
+            and element.CurrentControlType == module.UIA_EditControlTypeId
+        )
+    except Exception:
+        return False
+
+
+def focus_message_box(hwnd):
+    """Puts the text cursor in ChatGPT's message box, unless a text field
+    in ChatGPT already has it.
+
+    Returns True if a ChatGPT text field has focus afterwards, False if
+    not, and None if UI Automation is unavailable.
+    """
+    try:
+        uia, module = _get_uia()
+    except Exception:
+        return None
+
+    pid = window_pid(hwnd)
+
+    if _text_field_focused(uia, module, pid):
+        return True
+
+    condition = uia.CreateAndCondition(
+        uia.CreatePropertyCondition(
+            module.UIA_ControlTypePropertyId,
+            module.UIA_EditControlTypeId),
+        uia.CreatePropertyCondition(
+            module.UIA_ClassNamePropertyId, "ProseMirror"),
+    )
+
+    # Chromium builds its accessibility tree on first request, so the box
+    # may not be found on the very first try.
+    for _ in range(3):
+        try:
+            box = uia.ElementFromHandle(hwnd).FindFirst(
+                module.TreeScope_Descendants, condition)
+
+            if box:
+                box.SetFocus()
+                time.sleep(0.03)
+
+                if _text_field_focused(uia, module, pid):
+                    return True
+
+        except Exception:
+            pass
+
+        time.sleep(0.1)
+
+    return False
+
+
 # --------------------------------------------------
 # Window manager
 # --------------------------------------------------
@@ -289,6 +445,16 @@ class WindowManager:
             except OSError as e:
                 self.status = f"Error: {e}"
 
+    def find_chatgpt(self):
+        """ChatGPT's window if it is open and visible, else None."""
+        with self._lock:
+            if self._has_valid_window():
+                return (
+                    self.hwnd if user32.IsWindowVisible(self.hwnd) else None
+                )
+
+        return find_visible_chatgpt_window()
+
     def restore(self):
         with self._lock:
             if not self._has_valid_window():
@@ -350,7 +516,7 @@ class WindowManager:
 
         # The taskbar only notices the style change after hide + show.
         if style_changed and was_visible:
-            user32.ShowWindow(self.hwnd, SW_HIDE)
+            hide_window(self.hwnd)
 
         try:
             if style_changed:
@@ -371,11 +537,11 @@ class WindowManager:
         user32.ShowWindow(self.hwnd, SW_SHOW if activate else SW_SHOWNA)
 
         if activate:
-            user32.SetForegroundWindow(self.hwnd)
+            force_foreground(self.hwnd)
 
     def _hide(self):
         self.was_minimized = bool(user32.IsIconic(self.hwnd))
-        user32.ShowWindow(self.hwnd, SW_HIDE)
+        hide_window(self.hwnd)
         self.hidden_by_us = not user32.IsWindowVisible(self.hwnd)
         self._save_state()
 
@@ -391,7 +557,7 @@ class WindowManager:
         user32.ShowWindow(
             self.hwnd,
             SW_RESTORE if user32.IsIconic(self.hwnd) else SW_SHOW)
-        user32.SetForegroundWindow(self.hwnd)
+        force_foreground(self.hwnd)
 
         visible = bool(user32.IsWindowVisible(self.hwnd))
         self.hidden_by_us = not visible
@@ -416,7 +582,7 @@ class WindowManager:
             style_changed = current != restored_style
 
             if style_changed and visible:
-                user32.ShowWindow(hwnd, SW_HIDE)
+                hide_window(hwnd)
 
             if style_changed:
                 write_style(hwnd, restored_style)

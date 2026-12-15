@@ -13,7 +13,7 @@ sharing and transcription using the ChatGPT desktop app.
 - Dynamic audio device discovery (V1.1)
 - Audio device selection through GUI (V1.1)
 - Persistent device preferences (V1.1)
-- Optional manual microphone shortcut
+- Numpad shortcuts that act on ChatGPT from any app
 - ChatGPT window manager: keep ChatGPT always on top and out of the
   taskbar / Alt+Tab, with a global show / hide hotkey
 - Standalone Windows executable
@@ -56,40 +56,6 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python -m pip install pyinstaller
-```
-
-### 5. Install AutoHotkey (Optional)
-
-```powershell
-winget install --id AutoHotkey.AutoHotkey --exact
-```
-
-Start the manual microphone shortcut:
-
-```powershell
-Start-Process .\mic_hotkey.ahk
-```
-
-Supported shortcuts inside the ChatGPT desktop application:
-
-- Shift + Numpad 1
-- Ctrl + Shift + D (native ChatGPT shortcut)
-
-AutoHotkey runs separately from the controller EXE.
-
-### 6. Enable automatic hotkey startup (Optional)
-
-```powershell
-$startup = [Environment]::GetFolderPath("Startup")
-Copy-Item .\mic_hotkey.ahk "$startup\mic_hotkey.ahk" -Force
-```
-
-The shortcut starts automatically after Windows login.
-
-To disable automatic startup:
-
-```powershell
-Remove-Item "$startup\mic_hotkey.ahk"
 ```
 
 ## Audio Configuration
@@ -168,6 +134,24 @@ VB-CABLE must still be installed separately.
 5. Manually activate dictation when appropriate.
 6. Click Restore Normal Audio when finished.
 
+## Numpad Shortcuts
+
+Turn on "Enable Numpad Shortcuts" in the controller. The keys work from
+any application, and those that type into ChatGPT reach it even when
+another app has focus:
+
+| Key | Action |
+|---|---|
+| Numpad 1 | Start / stop ChatGPT dictation (sends Ctrl+Shift+D to ChatGPT) |
+| Numpad 2 | Capture the screen and copy it to the clipboard |
+| Numpad 3 | Paste the clipboard into ChatGPT |
+| Numpad 0 | Press Enter in ChatGPT |
+
+ChatGPT is focused just long enough to receive the keys, then focus
+returns to the app you were using. Nothing is sent if ChatGPT cannot be
+focused (for example while it is hidden). The keys work with Num Lock on
+or off, and are not typed into other apps while shortcuts are enabled.
+
 ## ChatGPT Window Manager
 
 Built into the controller (formerly the separate ChatGPTWindowManager app).
@@ -239,7 +223,6 @@ Screenshot features will respect application capture restrictions.
 - Pycaw
 - COMTypes
 - VB-CABLE
-- AutoHotkey
 - PyInstaller
 
 ## Disclaimer
