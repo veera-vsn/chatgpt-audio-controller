@@ -191,7 +191,9 @@ class AudioController(ctk.CTk):
 
         self.meter.set(0)
 
-        self.screenshot_panel = ScreenshotPanel(self.content)
+        self.screenshot_panel = ScreenshotPanel(
+            self.content, self.window_manager.find_chatgpt
+        )
         self.screenshot_panel.pack(fill="x", padx=25, pady=6)
 
         self.shortcuts = ShortcutManager(

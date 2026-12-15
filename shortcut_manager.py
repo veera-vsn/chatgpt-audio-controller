@@ -2,6 +2,8 @@ from threading import Event
 
 from pynput import keyboard
 
+from screenshot_panel import log
+
 # Set to True to print every key the hook sees (vk code + flags) to the console.
 DEBUG = False
 
@@ -20,6 +22,12 @@ DOWN_MESSAGES = (WM_KEYDOWN, WM_SYSKEYDOWN)
 # but without the "extended" flag, so they can be told apart from the real
 # arrow / Page Down / Insert keys, which are left alone.
 #   (vk, must_be_non_extended)
+# Paste, Enter and dictation are always sent to ChatGPT, even when another
+# app has focus (see ScreenshotPanel.send_to_chatgpt).
+DICTATION_KEYS = {
+    (0x61, False),  # VK_NUMPAD1  (Num Lock ON)
+    (0x23, True),   # VK_END from numpad 1 (Num Lock OFF)
+}
 CAPTURE_KEYS = {
     (0x62, False),  # VK_NUMPAD2  (Num Lock ON)
     (0x28, True),   # VK_DOWN from numpad 2 (Num Lock OFF)
@@ -33,6 +41,7 @@ ENTER_KEYS = {
     (0x2D, True),   # VK_INSERT from numpad 0 (Num Lock OFF)
 }
 # No numpad on your keyboard? Use function keys instead, e.g.:
+# DICTATION_KEYS = {(0x76, False)} # F7
 # CAPTURE_KEYS = {(0x77, False)}  # F8
 # PASTE_KEYS = {(0x78, False)}    # F9
 # ENTER_KEYS = {(0x79, False)}    # F10
@@ -55,6 +64,7 @@ class ShortcutManager:
         self.capture_requested = Event()
         self.paste_requested = Event()
         self.enter_requested = Event()
+        self.dictation_requested = Event()
         self._held = set()  # ignore auto-repeat while a key is held down
 
         self.root.after(50, self.process_events)
@@ -80,7 +90,9 @@ class ShortcutManager:
             vk = data.vkCode
             extended = bool(data.flags & LLKHF_EXTENDED)
 
-            if _match(CAPTURE_KEYS, vk, extended):
+            if _match(DICTATION_KEYS, vk, extended):
+                event = self.dictation_requested
+            elif _match(CAPTURE_KEYS, vk, extended):
                 event = self.capture_requested
             elif _match(PASTE_KEYS, vk, extended):
                 event = self.paste_requested
@@ -96,7 +108,7 @@ class ShortcutManager:
             else:
                 self._held.discard(vk)
 
-            # Stop the key reaching the focused app (no stray "0"/"2"/"3").
+            # Stop the key reaching the focused app (no stray digits).
             # suppress_event() raises internally, so it must be the last call.
             listener.suppress_event()
 
@@ -106,9 +118,14 @@ class ShortcutManager:
 
     def process_events(self):
         if self.enabled:
+            if self.dictation_requested.is_set():
+                self.dictation_requested.clear()
+                self.panel.toggle_dictation()
+
             if self.capture_requested.is_set():
                 self.capture_requested.clear()
                 self.panel.capture_and_copy()
+                log(f"'capture'  status={self.panel.status.cget('text')!r}")
 
             if self.paste_requested.is_set():
                 self.paste_requested.clear()
@@ -125,6 +142,7 @@ class ShortcutManager:
         self.capture_requested.clear()
         self.paste_requested.clear()
         self.enter_requested.clear()
+        self.dictation_requested.clear()
         self._held.clear()
 
         if self.listener:
