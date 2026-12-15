@@ -14,6 +14,8 @@ sharing and transcription using the ChatGPT desktop app.
 - Audio device selection through GUI (V1.1)
 - Persistent device preferences (V1.1)
 - Optional manual microphone shortcut
+- ChatGPT window manager: keep ChatGPT always on top and out of the
+  taskbar / Alt+Tab, with a global show / hide hotkey
 - Standalone Windows executable
 - No OpenAI API key required
 
@@ -165,6 +167,28 @@ VB-CABLE must still be installed separately.
 4. Open the ChatGPT desktop application.
 5. Manually activate dictation when appropriate.
 6. Click Restore Normal Audio when finished.
+
+## ChatGPT Window Manager
+
+Built into the controller (formerly the separate ChatGPTWindowManager app).
+Turn it on or off with the "Pin ChatGPT on top" switch (on by default).
+
+While on, the ChatGPT desktop window:
+
+- stays above other windows
+- is removed from the taskbar and Alt+Tab
+- is found again automatically if ChatGPT is restarted
+
+Global hotkeys (work from any application):
+
+- Ctrl + Shift + Space: show / hide ChatGPT
+- Ctrl + Shift + F12: restore audio and window settings, then exit
+
+Turning the switch off or closing the controller restores ChatGPT's
+original window settings and shows it again if it was hidden. If the
+controller is killed, the next start finds the (possibly hidden) window
+through `%USERPROFILE%\.chatgpt-controller\window_state.json` and
+restores it correctly.
 
 ## Privacy and Security
 
