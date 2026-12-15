@@ -57,6 +57,10 @@ _PROTOTYPES = {
             wintypes.UINT, wintypes.UINT, wintypes.UINT]),
         "PostThreadMessageW": (wintypes.BOOL, [
             wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+        "SetLayeredWindowAttributes": (wintypes.BOOL, [
+            wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]),
+        "RedrawWindow": (wintypes.BOOL, [
+            wintypes.HWND, ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]),
     },
     kernel32: {
         "OpenProcess": (
@@ -79,9 +83,21 @@ GWL_EXSTYLE = -20
 GW_OWNER = 4
 
 WS_EX_TOPMOST = 0x00000008
+WS_EX_TRANSPARENT = 0x00000020   # with LAYERED: mouse clicks pass through
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
-MANAGED_STYLES = WS_EX_TOOLWINDOW | WS_EX_APPWINDOW
+WS_EX_LAYERED = 0x00080000       # allows a window-wide opacity
+TASKBAR_STYLES = WS_EX_TOOLWINDOW | WS_EX_APPWINDOW
+EFFECT_STYLES = WS_EX_LAYERED | WS_EX_TRANSPARENT
+MANAGED_STYLES = TASKBAR_STYLES | EFFECT_STYLES
+
+LWA_ALPHA = 0x2
+RDW_REPAINT = 0x0001 | 0x0004 | 0x0080 | 0x0400  # INVALIDATE ERASE ALLCHILDREN FRAME
+
+# Ghost mode at 100% opacity would be an invisible-to-the-mouse but solid
+# window, which is confusing: it uses this opacity instead.
+GHOST_DEFAULT_OPACITY = 60
+MIN_OPACITY = 20
 
 HWND_TOPMOST = wintypes.HWND(-1)
 HWND_NOTOPMOST = wintypes.HWND(-2)
@@ -102,6 +118,7 @@ MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 
 VK_SPACE = 0x20
+VK_G = 0x47
 VK_F12 = 0x7B
 
 WM_QUIT = 0x0012
@@ -366,6 +383,55 @@ def focus_message_box(hwnd):
     return False
 
 
+def is_send_button(name):
+    # "Send prompt"; only present while the message box has content (when
+    # empty, ChatGPT shows "Start Voice" in its place).
+    return name.startswith("send") and "feedback" not in name
+
+
+def is_dictate_button(name):
+    # Shown while dictation is off; replaced by stop / submit buttons while
+    # dictating.
+    return name == "dictate"
+
+
+def send_button_state(hwnd):
+    """True if ChatGPT's send button is enabled, False if disabled (e.g.
+    while an attachment is still uploading), None if not found."""
+    return button_state(hwnd, is_send_button)
+
+
+def dictate_button_state(hwnd):
+    """True if dictation is off and can be started, False if the Dictate
+    button is disabled, None if it is not shown (e.g. already dictating)."""
+    return button_state(hwnd, is_dictate_button)
+
+
+def button_state(hwnd, matches):
+    """Enabled state of the first ChatGPT button whose lower-case name
+    satisfies matches(name): True / False, or None if there is no such
+    button or UI Automation is unavailable."""
+    try:
+        uia, module = _get_uia()
+        buttons = uia.ElementFromHandle(hwnd).FindAll(
+            module.TreeScope_Descendants,
+            uia.CreatePropertyCondition(
+                module.UIA_ControlTypePropertyId,
+                module.UIA_ButtonControlTypeId))
+
+        for i in range(buttons.Length):
+            button = buttons.GetElement(i)
+            name = (button.CurrentName or "").lower()
+
+            if matches(name):
+                return bool(button.CurrentIsEnabled)
+
+    except Exception:
+        pass
+
+    return None
+
+
 # --------------------------------------------------
 # Window manager
 # --------------------------------------------------
@@ -383,6 +449,9 @@ class WindowManager:
         self._reset()
         self.active = False
         self.status = "Off"
+        # Survive reconnects: they are settings, not window state.
+        self.opacity = 100
+        self.ghost = False
 
     def _reset(self):
         self.hwnd = None
@@ -390,6 +459,7 @@ class WindowManager:
         self.original_style = 0
         self.hidden_by_us = False
         self.was_minimized = False
+        self._applied_alpha = None
 
     def _has_valid_window(self):
         return (
@@ -422,10 +492,29 @@ class WindowManager:
                     return
 
                 self._apply_styles()
+                self._apply_effects()
                 self._update_status()
 
             except OSError as e:
                 self.status = f"Error: {e}"
+
+    def set_opacity(self, percent):
+        """Opacity of the pinned ChatGPT window, MIN_OPACITY..100."""
+        with self._lock:
+            self.opacity = max(MIN_OPACITY, min(100, int(round(percent))))
+            self._apply_effects_if_connected()
+
+    def set_ghost(self, enabled):
+        """Ghost mode: ChatGPT is see-through and mouse clicks pass through
+        it to the window below. Keyboard focus still works."""
+        with self._lock:
+            self.ghost = bool(enabled)
+            self._apply_effects_if_connected()
+
+    def effective_opacity(self):
+        if self.ghost and self.opacity >= 100:
+            return GHOST_DEFAULT_OPACITY
+        return self.opacity
 
     def toggle_visibility(self):
         with self._lock:
@@ -504,7 +593,8 @@ class WindowManager:
         current = read_style(self.hwnd)
         desired = (current | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
 
-        style_changed = current != desired
+        # Only the taskbar styles need the hide / show below.
+        style_changed = (current & TASKBAR_STYLES) != (desired & TASKBAR_STYLES)
         already_topmost = bool(current & WS_EX_TOPMOST)
 
         if not style_changed and already_topmost:
@@ -527,6 +617,48 @@ class WindowManager:
         finally:
             if style_changed and was_visible:
                 self._show_again(was_minimized, was_foreground)
+
+    def _apply_effects_if_connected(self):
+        if not self.active:
+            return
+
+        try:
+            if self._has_valid_window():
+                self._apply_effects()
+        except OSError as e:
+            self.status = f"Error: {e}"
+
+    def _apply_effects(self):
+        """Opacity and click-through. Needs no hide / show, unlike the
+        taskbar styles."""
+        current = read_style(self.hwnd)
+        opacity = self.effective_opacity()
+        layered = opacity < 100
+
+        desired = (
+            (current & ~EFFECT_STYLES)
+            | (self.original_style & EFFECT_STYLES)
+            | (WS_EX_LAYERED if layered else 0)
+            | (WS_EX_TRANSPARENT if self.ghost else 0)
+        )
+
+        if desired != current:
+            write_style(self.hwnd, desired)
+
+        if layered:
+            alpha = round(opacity * 255 / 100)
+
+            if desired != current or self._applied_alpha != alpha:
+                if not user32.SetLayeredWindowAttributes(
+                        self.hwnd, 0, alpha, LWA_ALPHA):
+                    raise ctypes.WinError(ctypes.get_last_error())
+
+                self._applied_alpha = alpha
+
+        elif self._applied_alpha is not None:
+            # Back to solid: make sure it repaints fully.
+            user32.RedrawWindow(self.hwnd, None, None, RDW_REPAINT)
+            self._applied_alpha = None
 
     def _show_again(self, minimized, activate):
         if minimized:
@@ -552,6 +684,7 @@ class WindowManager:
     def _show(self):
         # Apply styles while still hidden: no flicker, no focus loss.
         self._apply_styles()
+        self._apply_effects()
 
         # SW_RESTORE only when minimized; it would un-maximize otherwise.
         user32.ShowWindow(
@@ -586,6 +719,10 @@ class WindowManager:
 
             if style_changed:
                 write_style(hwnd, restored_style)
+
+                if (current & WS_EX_LAYERED) and not (
+                        restored_style & WS_EX_LAYERED):
+                    user32.RedrawWindow(hwnd, None, None, RDW_REPAINT)
 
             set_topmost(hwnd, bool(self.original_style & WS_EX_TOPMOST))
             restored = True

@@ -15,8 +15,8 @@ from screenshot_panel import ScreenshotPanel
 from shortcut_manager import ShortcutManager
 from audio_devices import get_audio_devices, get_default_device
 from window_manager import (
-    WindowManager, GlobalHotkeys,
-    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_F12
+    WindowManager, GlobalHotkeys, MIN_OPACITY,
+    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_G, VK_F12
 )
 
 
@@ -38,6 +38,25 @@ CONFIG_DIR.mkdir(exist_ok=True)
 
 CONFIG_FILE = CONFIG_DIR / "audio_settings.json"
 
+# Opacity and "mic on after send", remembered between runs. Ghost mode is
+# not: it always starts off, so ChatGPT is never unexpectedly unclickable.
+UI_SETTINGS_FILE = CONFIG_DIR / "ui_settings.json"
+
+
+def load_ui_settings():
+    try:
+        settings = json.loads(UI_SETTINGS_FILE.read_text(encoding="utf-8"))
+        return settings if isinstance(settings, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_ui_settings(settings):
+    try:
+        UI_SETTINGS_FILE.write_text(json.dumps(settings), encoding="utf-8")
+    except OSError:
+        pass
+
 # Windows "Communications activity" setting (Sound > Communications tab).
 # When an app opens a communications microphone (e.g. pressing the mic button
 # in ChatGPT), Windows lowers all other sounds by 80% by default, which also
@@ -49,6 +68,7 @@ DUCKING_DO_NOTHING = 3
 # Global hotkeys (work from any app).
 HOTKEY_TOGGLE_CHATGPT = 1   # Ctrl+Shift+Space: show / hide ChatGPT
 HOTKEY_EXIT = 2             # Ctrl+Shift+F12: restore everything and exit
+HOTKEY_GHOST = 3            # Ctrl+Shift+G: ghost mode on / off
 HOTKEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
 WINDOW_REFRESH_MS = 2000
 
@@ -102,14 +122,18 @@ class AudioController(ctk.CTk):
         self.hotkeys = GlobalHotkeys({
             HOTKEY_TOGGLE_CHATGPT: (HOTKEY_MODIFIERS, VK_SPACE),
             HOTKEY_EXIT: (HOTKEY_MODIFIERS, VK_F12),
+            HOTKEY_GHOST: (HOTKEY_MODIFIERS, VK_G),
         })
         self.hotkey_error = None
 
         if not self.hotkeys.start():
             self.hotkey_error = "Hotkeys unavailable (in use by another app)"
 
+        self.ui_settings = load_ui_settings()
+
         self.build_ui()
         self.protocol("WM_DELETE_WINDOW", self.close_app)
+        self.load_window_settings()
 
         # On by default, like the standalone window manager was.
         self.window_switch.select()
@@ -212,6 +236,16 @@ class AudioController(ctk.CTk):
             before=self.screenshot_panel.status
         )
 
+        self.mic_switch = ctk.CTkSwitch(
+            self.screenshot_panel,
+            text="Mic on after send (Numpad 0 / 4)",
+            command=self.toggle_mic_after_send
+        )
+        self.mic_switch.pack(
+            pady=(4, 0),
+            before=self.screenshot_panel.status
+        )
+
         # Start and Restore side by side to save vertical space.
         buttons = ctk.CTkFrame(self.content, fg_color="transparent")
         buttons.pack(fill="x", padx=25, pady=(6, 0))
@@ -274,7 +308,33 @@ class AudioController(ctk.CTk):
             text_color="#9CA3AF",
             font=("Segoe UI", 11)
         )
-        self.window_status.grid(row=1, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
+        # Ghost mode + opacity on one row.
+        self.ghost_switch = ctk.CTkSwitch(
+            window_frame,
+            text="Ghost mode",
+            command=self.toggle_ghost
+        )
+        self.ghost_switch.grid(row=1, column=0, padx=(15, 8), pady=(6, 2), sticky="w")
+
+        self.opacity_slider = ctk.CTkSlider(
+            window_frame,
+            from_=MIN_OPACITY,
+            to=100,
+            number_of_steps=(100 - MIN_OPACITY) // 5,
+            command=self.change_opacity
+        )
+        self.opacity_slider.grid(row=1, column=1, padx=4, pady=(6, 2), sticky="ew")
+
+        self.opacity_label = ctk.CTkLabel(
+            window_frame,
+            text="100%",
+            width=100,
+            text_color="#9CA3AF"
+        )
+        self.opacity_label.grid(row=1, column=2, padx=(8, 15), pady=(6, 2))
+
+        self.window_status.configure(wraplength=440, justify="left")
+        self.window_status.grid(row=2, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
 
         ctk.CTkLabel(
             self.content,
@@ -699,7 +759,56 @@ class AudioController(ctk.CTk):
         if self.window_switch.get():
             self.window_manager.start()
         else:
+            # Unpinning puts ChatGPT fully back to normal, ghost mode included.
+            self.window_manager.set_ghost(False)
+            self.ghost_switch.deselect()
+            self.update_opacity_label()
             self.window_manager.stop()
+
+    def load_window_settings(self):
+        opacity = self.ui_settings.get("opacity", 100)
+
+        if not isinstance(opacity, (int, float)):
+            opacity = 100
+
+        self.opacity_slider.set(opacity)
+        self.change_opacity(opacity, save=False)
+
+        if self.ui_settings.get("mic_after_send", True):
+            self.mic_switch.select()
+        else:
+            self.mic_switch.deselect()
+
+        self.toggle_mic_after_send(save=False)
+
+    def save_window_settings(self):
+        self.ui_settings["opacity"] = self.window_manager.opacity
+        self.ui_settings["mic_after_send"] = bool(self.mic_switch.get())
+        save_ui_settings(self.ui_settings)
+
+    def change_opacity(self, value, save=True):
+        self.window_manager.set_opacity(value)
+        self.update_opacity_label()
+
+        if save:
+            self.save_window_settings()
+
+    def update_opacity_label(self):
+        shown = self.window_manager.effective_opacity()
+        self.opacity_label.configure(
+            text=f"Opacity {shown}%",
+            text_color="#22C55E" if self.window_manager.ghost else "#9CA3AF"
+        )
+
+    def toggle_ghost(self):
+        self.window_manager.set_ghost(bool(self.ghost_switch.get()))
+        self.update_opacity_label()
+
+    def toggle_mic_after_send(self, save=True):
+        self.screenshot_panel.mic_after_send = bool(self.mic_switch.get())
+
+        if save:
+            self.save_window_settings()
 
     def refresh_window_manager(self):
         self.window_manager.refresh()
@@ -711,22 +820,29 @@ class AudioController(ctk.CTk):
                 self.window_manager.toggle_visibility()
             elif hotkey_id == HOTKEY_EXIT:
                 self.close_app()
+            elif hotkey_id == HOTKEY_GHOST and self.window_manager.active:
+                self.ghost_switch.toggle()  # runs toggle_ghost
 
     def update_window_status(self):
         status = self.hotkey_error or self.window_manager.status
-        hint = "" if self.hotkey_error else "  |  Ctrl+Shift+Space: show / hide"
+        hint = "" if self.hotkey_error else (
+            "  |  Ctrl+Shift+Space: show / hide  |  Ctrl+Shift+G: ghost")
+
+        if self.window_manager.ghost and status == "ChatGPT pinned on top":
+            status = "Ghost mode: clicks pass through (Numpad 6 to type)"
 
         if status.startswith(("Error", "Restore error", "Hotkeys")) or status.endswith("failed"):
             color = "#EF4444"
-        elif status in ("ChatGPT pinned on top", "ChatGPT hidden"):
+        elif status in ("ChatGPT pinned on top", "ChatGPT hidden") or status.startswith("Ghost"):
             color = "#22C55E"
         else:
             color = "#9CA3AF"
 
         self.window_status.configure(text=status + hint, text_color=color)
-        self.window_toggle_button.configure(
-            state="normal" if self.window_manager.active else "disabled"
-        )
+        state = "normal" if self.window_manager.active else "disabled"
+        self.window_toggle_button.configure(state=state)
+        self.ghost_switch.configure(state=state)
+        self.opacity_slider.configure(state=state)
 
     def destroy(self):
         # Put ChatGPT's window back and release the global hotkeys
