@@ -16,6 +16,8 @@ sharing and transcription using the ChatGPT desktop app.
 - Numpad shortcuts that act on ChatGPT from any app
 - ChatGPT window manager: keep ChatGPT always on top and out of the
   taskbar / Alt+Tab, with a global show / hide hotkey
+- Opacity slider and ghost mode (see-through, click-through ChatGPT)
+- Mic turns back on automatically after sending
 - Standalone Windows executable
 - No OpenAI API key required
 
@@ -146,11 +148,21 @@ another app has focus:
 | Numpad 2 | Capture the screen and copy it to the clipboard |
 | Numpad 3 | Paste the clipboard into ChatGPT |
 | Numpad 0 | Press Enter in ChatGPT |
+| Numpad 4 | Capture the screen and send it to ChatGPT (pastes it, waits for the upload, presses Enter) |
+| Numpad 5 | Send the text selected in the current app to ChatGPT (pasted, not sent, so you can add a question) |
+| Numpad 6 | Put the cursor in ChatGPT's message box to type (works in ghost mode); click another app to leave |
 
 ChatGPT is focused just long enough to receive the keys, then focus
 returns to the app you were using. Nothing is sent if ChatGPT cannot be
 focused (for example while it is hidden). The keys work with Num Lock on
 or off, and are not typed into other apps while shortcuts are enabled.
+
+With "Mic on after send" on (the default), dictation starts again after
+Numpad 0 or Numpad 4 sends a message, as soon as ChatGPT allows it. If you
+were already dictating, the mic is left alone.
+
+Numpad 5 copies the selection with Ctrl+C (Ctrl+Insert in terminals, where
+Ctrl+C would stop the running command), so it replaces the clipboard.
 
 ## ChatGPT Window Manager
 
@@ -166,7 +178,16 @@ While on, the ChatGPT desktop window:
 Global hotkeys (work from any application):
 
 - Ctrl + Shift + Space: show / hide ChatGPT
+- Ctrl + Shift + G: ghost mode on / off
 - Ctrl + Shift + F12: restore audio and window settings, then exit
+
+Opacity slider: makes the pinned ChatGPT see-through (20-100%,
+remembered between runs).
+
+Ghost mode: ChatGPT is see-through and mouse clicks pass through it to
+the window underneath (at the slider's opacity, or 60% if the slider is at
+100%). Use Numpad 6 to type into ChatGPT while in ghost mode. Ghost mode
+always starts off.
 
 Turning the switch off or closing the controller restores ChatGPT's
 original window settings and shows it again if it was hidden. If the

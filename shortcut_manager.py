@@ -22,8 +22,8 @@ DOWN_MESSAGES = (WM_KEYDOWN, WM_SYSKEYDOWN)
 # but without the "extended" flag, so they can be told apart from the real
 # arrow / Page Down / Insert keys, which are left alone.
 #   (vk, must_be_non_extended)
-# Paste, Enter and dictation are always sent to ChatGPT, even when another
-# app has focus (see ScreenshotPanel.send_to_chatgpt).
+# Paste, Enter, dictation, capture + send and send selection always go to
+# ChatGPT, even when another app has focus (see ScreenshotPanel.send_to_chatgpt).
 DICTATION_KEYS = {
     (0x61, False),  # VK_NUMPAD1  (Num Lock ON)
     (0x23, True),   # VK_END from numpad 1 (Num Lock OFF)
@@ -39,6 +39,18 @@ PASTE_KEYS = {
 ENTER_KEYS = {
     (0x60, False),  # VK_NUMPAD0  (Num Lock ON)
     (0x2D, True),   # VK_INSERT from numpad 0 (Num Lock OFF)
+}
+CAPTURE_SEND_KEYS = {
+    (0x64, False),  # VK_NUMPAD4  (Num Lock ON)
+    (0x25, True),   # VK_LEFT from numpad 4 (Num Lock OFF)
+}
+SELECTION_KEYS = {
+    (0x65, False),  # VK_NUMPAD5  (Num Lock ON)
+    (0x0C, False),  # VK_CLEAR from numpad 5 (Num Lock OFF, numpad only)
+}
+TYPE_KEYS = {
+    (0x66, False),  # VK_NUMPAD6  (Num Lock ON)
+    (0x27, True),   # VK_RIGHT from numpad 6 (Num Lock OFF)
 }
 # No numpad on your keyboard? Use function keys instead, e.g.:
 # DICTATION_KEYS = {(0x76, False)} # F7
@@ -65,6 +77,9 @@ class ShortcutManager:
         self.paste_requested = Event()
         self.enter_requested = Event()
         self.dictation_requested = Event()
+        self.capture_send_requested = Event()
+        self.selection_requested = Event()
+        self.type_requested = Event()
         self._held = set()  # ignore auto-repeat while a key is held down
 
         self.root.after(50, self.process_events)
@@ -98,6 +113,12 @@ class ShortcutManager:
                 event = self.paste_requested
             elif _match(ENTER_KEYS, vk, extended):
                 event = self.enter_requested
+            elif _match(CAPTURE_SEND_KEYS, vk, extended):
+                event = self.capture_send_requested
+            elif _match(SELECTION_KEYS, vk, extended):
+                event = self.selection_requested
+            elif _match(TYPE_KEYS, vk, extended):
+                event = self.type_requested
             else:
                 return True  # not ours, let it through untouched
 
@@ -135,6 +156,18 @@ class ShortcutManager:
                 self.enter_requested.clear()
                 self.panel.press_enter()
 
+            if self.capture_send_requested.is_set():
+                self.capture_send_requested.clear()
+                self.panel.capture_and_send()
+
+            if self.selection_requested.is_set():
+                self.selection_requested.clear()
+                self.panel.send_selection()
+
+            if self.type_requested.is_set():
+                self.type_requested.clear()
+                self.panel.focus_for_typing()
+
         self.root.after(50, self.process_events)
 
     def disable(self):
@@ -143,6 +176,9 @@ class ShortcutManager:
         self.paste_requested.clear()
         self.enter_requested.clear()
         self.dictation_requested.clear()
+        self.capture_send_requested.clear()
+        self.selection_requested.clear()
+        self.type_requested.clear()
         self._held.clear()
 
         if self.listener:
