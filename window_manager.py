@@ -1,0 +1,558 @@
+"""Keeps the ChatGPT desktop window always on top and out of the taskbar /
+Alt+Tab, with global hotkeys to hide and show it.
+
+Python port of the former ChatGPTWindowManager (C#) app. Uses only ctypes,
+so it adds no dependencies to the PyInstaller build.
+"""
+
+import ctypes
+import json
+import os
+import queue
+import threading
+from ctypes import wintypes
+from pathlib import Path
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+# --------------------------------------------------
+# Win32 API
+# --------------------------------------------------
+
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+_PROTOTYPES = {
+    user32: {
+        "IsWindow": (wintypes.BOOL, [wintypes.HWND]),
+        "IsWindowVisible": (wintypes.BOOL, [wintypes.HWND]),
+        "IsIconic": (wintypes.BOOL, [wintypes.HWND]),
+        "GetWindowThreadProcessId": (
+            wintypes.DWORD, [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]),
+        "GetWindow": (wintypes.HWND, [wintypes.HWND, wintypes.UINT]),
+        "EnumWindows": (wintypes.BOOL, [WNDENUMPROC, wintypes.LPARAM]),
+        "GetWindowLongW": (wintypes.LONG, [wintypes.HWND, ctypes.c_int]),
+        "SetWindowLongW": (
+            wintypes.LONG, [wintypes.HWND, ctypes.c_int, wintypes.LONG]),
+        "SetWindowPos": (wintypes.BOOL, [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT]),
+        "ShowWindow": (wintypes.BOOL, [wintypes.HWND, ctypes.c_int]),
+        "GetForegroundWindow": (wintypes.HWND, []),
+        "SetForegroundWindow": (wintypes.BOOL, [wintypes.HWND]),
+        "RegisterHotKey": (
+            wintypes.BOOL,
+            [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]),
+        "UnregisterHotKey": (wintypes.BOOL, [wintypes.HWND, ctypes.c_int]),
+        "GetMessageW": (wintypes.BOOL, [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+            wintypes.UINT, wintypes.UINT]),
+        "PeekMessageW": (wintypes.BOOL, [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+            wintypes.UINT, wintypes.UINT, wintypes.UINT]),
+        "PostThreadMessageW": (wintypes.BOOL, [
+            wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]),
+    },
+    kernel32: {
+        "OpenProcess": (
+            wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]),
+        "QueryFullProcessImageNameW": (wintypes.BOOL, [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD)]),
+        "CloseHandle": (wintypes.BOOL, [wintypes.HANDLE]),
+        "GetCurrentThreadId": (wintypes.DWORD, []),
+    },
+}
+
+for _dll, _functions in _PROTOTYPES.items():
+    for _name, (_restype, _argtypes) in _functions.items():
+        _function = getattr(_dll, _name)
+        _function.restype = _restype
+        _function.argtypes = _argtypes
+
+GWL_EXSTYLE = -20
+GW_OWNER = 4
+
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+MANAGED_STYLES = WS_EX_TOOLWINDOW | WS_EX_APPWINDOW
+
+HWND_TOPMOST = wintypes.HWND(-1)
+HWND_NOTOPMOST = wintypes.HWND(-2)
+
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
+
+SW_HIDE = 0
+SW_SHOW = 5
+SW_SHOWMINNOACTIVE = 7
+SW_SHOWNA = 8
+SW_RESTORE = 9
+
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_NOREPEAT = 0x4000
+
+VK_SPACE = 0x20
+VK_F12 = 0x7B
+
+WM_QUIT = 0x0012
+WM_USER = 0x0400
+WM_HOTKEY = 0x0312
+PM_NOREMOVE = 0x0000
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+PROCESS_EXE = "chatgpt.exe"
+
+STATE_FILE = Path.home() / ".chatgpt-controller" / "window_state.json"
+
+
+def _style_to_int(value):
+    # GetWindowLongW returns a signed LONG; keep the bits unsigned.
+    return value & 0xFFFFFFFF
+
+
+def _int_to_style(value):
+    value &= 0xFFFFFFFF
+    return value - 0x100000000 if value & 0x80000000 else value
+
+
+def read_style(hwnd):
+    ctypes.set_last_error(0)
+    result = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    error = ctypes.get_last_error()
+
+    if result == 0 and error != 0:
+        raise ctypes.WinError(error)
+
+    return _style_to_int(result)
+
+
+def write_style(hwnd, style):
+    ctypes.set_last_error(0)
+    result = user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _int_to_style(style))
+    error = ctypes.get_last_error()
+
+    if result == 0 and error != 0:
+        raise ctypes.WinError(error)
+
+
+def set_topmost(hwnd, enabled):
+    if not user32.SetWindowPos(
+            hwnd,
+            HWND_TOPMOST if enabled else HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def window_pid(hwnd):
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def _process_exe(pid):
+    handle = kernel32.OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+
+    if not handle:
+        return ""
+
+    try:
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+
+        if not kernel32.QueryFullProcessImageNameW(
+                handle, 0, buffer, ctypes.byref(size)):
+            return ""
+
+        return os.path.basename(buffer.value).lower()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def is_chatgpt_window(hwnd, expected_pid):
+    """True if the window exists, even hidden, and belongs to ChatGPT."""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+
+    pid = window_pid(hwnd)
+    return pid == expected_pid and _process_exe(pid) == PROCESS_EXE
+
+
+def find_visible_chatgpt_window():
+    """ChatGPT's visible, unowned top-level window, or None."""
+    exe_by_pid = {}
+    found = []
+
+    def callback(hwnd, _):
+        if (not user32.IsWindowVisible(hwnd)
+                or user32.GetWindow(hwnd, GW_OWNER)):
+            return True
+
+        pid = window_pid(hwnd)
+
+        if pid not in exe_by_pid:
+            exe_by_pid[pid] = _process_exe(pid)
+
+        if exe_by_pid[pid] != PROCESS_EXE:
+            return True
+
+        found.append(hwnd)
+        return False
+
+    user32.EnumWindows(WNDENUMPROC(callback), 0)
+    return found[0] if found else None
+
+
+# --------------------------------------------------
+# Window manager
+# --------------------------------------------------
+
+class WindowManager:
+    """Pins ChatGPT on top and removes it from the taskbar / Alt+Tab.
+
+    All public methods are thread-safe. restore() puts the window back
+    the way it was; a small state file lets a later run find and restore
+    a window left modified (or hidden) by a run that did not exit cleanly.
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._reset()
+        self.active = False
+        self.status = "Off"
+
+    def _reset(self):
+        self.hwnd = None
+        self.pid = 0
+        self.original_style = 0
+        self.hidden_by_us = False
+        self.was_minimized = False
+
+    def _has_valid_window(self):
+        return (
+            bool(self.hwnd)
+            and bool(user32.IsWindow(self.hwnd))
+            and window_pid(self.hwnd) == self.pid
+        )
+
+    # ---- public API --------------------------------
+
+    def start(self):
+        with self._lock:
+            self.active = True
+            self.refresh()
+
+    def stop(self):
+        with self._lock:
+            self.restore()
+            self.active = False
+            self.status = "Off"
+
+    def refresh(self):
+        with self._lock:
+            if not self.active:
+                return
+
+            try:
+                if not self._connect():
+                    self.status = "Waiting for ChatGPT"
+                    return
+
+                self._apply_styles()
+                self._update_status()
+
+            except OSError as e:
+                self.status = f"Error: {e}"
+
+    def toggle_visibility(self):
+        with self._lock:
+            if not self.active:
+                return
+
+            try:
+                if not self._connect():
+                    self.status = "Open ChatGPT first"
+                    return
+
+                if user32.IsWindowVisible(self.hwnd):
+                    self._hide()
+                else:
+                    self._show()
+
+            except OSError as e:
+                self.status = f"Error: {e}"
+
+    def restore(self):
+        with self._lock:
+            if not self._has_valid_window():
+                if self.hwnd:
+                    _delete_state()
+
+                self._reset()
+                return
+
+            try:
+                self._restore_window()
+            finally:
+                self._reset()
+
+    # ---- internals ---------------------------------
+
+    def _update_status(self):
+        if self.hidden_by_us and not user32.IsWindowVisible(self.hwnd):
+            self.status = "ChatGPT hidden"
+        else:
+            self.status = "ChatGPT pinned on top"
+
+    def _connect(self):
+        if self._has_valid_window():
+            return True
+
+        self._reset()
+
+        if self._resume_saved_state():
+            return True
+
+        hwnd = find_visible_chatgpt_window()
+
+        if not hwnd:
+            return False
+
+        pid = window_pid(hwnd)
+        style = read_style(hwnd)  # raises before anything is assigned
+
+        self.hwnd = hwnd
+        self.pid = pid
+        self.original_style = style
+        self._save_state()
+        return True
+
+    def _apply_styles(self):
+        current = read_style(self.hwnd)
+        desired = (current | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
+
+        style_changed = current != desired
+        already_topmost = bool(current & WS_EX_TOPMOST)
+
+        if not style_changed and already_topmost:
+            return
+
+        was_visible = bool(user32.IsWindowVisible(self.hwnd))
+        was_minimized = bool(user32.IsIconic(self.hwnd))
+        was_foreground = user32.GetForegroundWindow() == self.hwnd
+
+        # The taskbar only notices the style change after hide + show.
+        if style_changed and was_visible:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+
+        try:
+            if style_changed:
+                write_style(self.hwnd, desired)
+
+            set_topmost(self.hwnd, True)
+
+        finally:
+            if style_changed and was_visible:
+                self._show_again(was_minimized, was_foreground)
+
+    def _show_again(self, minimized, activate):
+        if minimized:
+            user32.ShowWindow(self.hwnd, SW_SHOWMINNOACTIVE)
+            return
+
+        # SW_SHOW / SW_SHOWNA keep the maximized state.
+        user32.ShowWindow(self.hwnd, SW_SHOW if activate else SW_SHOWNA)
+
+        if activate:
+            user32.SetForegroundWindow(self.hwnd)
+
+    def _hide(self):
+        self.was_minimized = bool(user32.IsIconic(self.hwnd))
+        user32.ShowWindow(self.hwnd, SW_HIDE)
+        self.hidden_by_us = not user32.IsWindowVisible(self.hwnd)
+        self._save_state()
+
+        self.status = (
+            "ChatGPT hidden" if self.hidden_by_us else "Hide failed"
+        )
+
+    def _show(self):
+        # Apply styles while still hidden: no flicker, no focus loss.
+        self._apply_styles()
+
+        # SW_RESTORE only when minimized; it would un-maximize otherwise.
+        user32.ShowWindow(
+            self.hwnd,
+            SW_RESTORE if user32.IsIconic(self.hwnd) else SW_SHOW)
+        user32.SetForegroundWindow(self.hwnd)
+
+        visible = bool(user32.IsWindowVisible(self.hwnd))
+        self.hidden_by_us = not visible
+        self.was_minimized = False
+        self._save_state()
+
+        self.status = "ChatGPT pinned on top" if visible else "Show failed"
+
+    def _restore_window(self):
+        hwnd = self.hwnd
+        visible = bool(user32.IsWindowVisible(hwnd))
+        minimized = bool(user32.IsIconic(hwnd))
+        restore_visibility = visible or self.hidden_by_us
+        restored = False
+
+        try:
+            current = read_style(hwnd)
+            restored_style = (
+                (current & ~MANAGED_STYLES)
+                | (self.original_style & MANAGED_STYLES)
+            )
+            style_changed = current != restored_style
+
+            if style_changed and visible:
+                user32.ShowWindow(hwnd, SW_HIDE)
+
+            if style_changed:
+                write_style(hwnd, restored_style)
+
+            set_topmost(hwnd, bool(self.original_style & WS_EX_TOPMOST))
+            restored = True
+
+        except OSError as e:
+            self.status = f"Restore error: {e}"
+
+        finally:
+            if restore_visibility:
+                user32.ShowWindow(
+                    hwnd,
+                    SW_SHOWMINNOACTIVE
+                    if minimized or (self.hidden_by_us and self.was_minimized)
+                    else SW_SHOWNA)
+
+        # Keep the state file if restoring failed, so the next run still
+        # knows the original style.
+        if restored:
+            _delete_state()
+
+    # ---- saved state -------------------------------
+
+    def _resume_saved_state(self):
+        try:
+            state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            hwnd = int(state["hwnd"])
+            pid = int(state["pid"])
+            original_style = int(state["original_style"])
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError, KeyError, TypeError):
+            _delete_state()
+            return False
+
+        if not is_chatgpt_window(hwnd, pid):
+            # ChatGPT was restarted: that window no longer exists.
+            _delete_state()
+            return False
+
+        self.hwnd = hwnd
+        self.pid = pid
+        self.original_style = original_style
+        self.hidden_by_us = bool(state.get("hidden_by_us"))
+        self.was_minimized = bool(state.get("was_minimized"))
+        return True
+
+    def _save_state(self):
+        try:
+            STATE_FILE.parent.mkdir(exist_ok=True)
+            STATE_FILE.write_text(json.dumps({
+                "hwnd": self.hwnd,
+                "pid": self.pid,
+                "original_style": self.original_style,
+                "hidden_by_us": self.hidden_by_us,
+                "was_minimized": self.was_minimized,
+            }), encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _delete_state():
+    try:
+        STATE_FILE.unlink()
+    except OSError:
+        pass
+
+
+# --------------------------------------------------
+# Global hotkeys
+# --------------------------------------------------
+
+class GlobalHotkeys:
+    """Registers system-wide hotkeys on a background thread.
+
+    bindings: {id: (modifiers, virtual_key)}. Pressed ids are queued;
+    read them from the GUI thread with poll().
+    """
+
+    def __init__(self, bindings):
+        self._bindings = bindings
+        self._pressed = queue.SimpleQueue()
+        self._ready = threading.Event()
+        self._thread = None
+        self._thread_id = 0
+        self.errors = []
+
+    def start(self):
+        self._thread = threading.Thread(
+            target=self._run, name="GlobalHotkeys", daemon=True)
+        self._thread.start()
+        self._ready.wait(timeout=2)
+        return not self.errors
+
+    def poll(self):
+        pressed = []
+
+        while True:
+            try:
+                pressed.append(self._pressed.get_nowait())
+            except queue.Empty:
+                return pressed
+
+    def stop(self):
+        if self._thread and self._thread.is_alive():
+            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+            self._thread.join(timeout=2)
+
+        self._thread = None
+
+    def _run(self):
+        msg = wintypes.MSG()
+
+        # Create this thread's message queue before anyone posts to it.
+        user32.PeekMessageW(
+            ctypes.byref(msg), None, WM_USER, WM_USER, PM_NOREMOVE)
+        self._thread_id = kernel32.GetCurrentThreadId()
+
+        registered = []
+
+        for hotkey_id, (modifiers, key) in self._bindings.items():
+            if user32.RegisterHotKey(None, hotkey_id, modifiers, key):
+                registered.append(hotkey_id)
+            else:
+                self.errors.append(
+                    f"hotkey {hotkey_id}: "
+                    f"{ctypes.WinError(ctypes.get_last_error()).strerror}")
+
+        self._ready.set()
+
+        try:
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == WM_HOTKEY:
+                    self._pressed.put(msg.wParam)
+        finally:
+            for hotkey_id in registered:
+                user32.UnregisterHotKey(None, hotkey_id)

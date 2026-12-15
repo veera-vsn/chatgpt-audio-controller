@@ -14,6 +14,10 @@ from device_selector import DeviceSelector
 from screenshot_panel import ScreenshotPanel
 from shortcut_manager import ShortcutManager
 from audio_devices import get_audio_devices, get_default_device
+from window_manager import (
+    WindowManager, GlobalHotkeys,
+    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_F12
+)
 
 
 ctk.set_appearance_mode("dark")
@@ -41,6 +45,12 @@ CONFIG_FILE = CONFIG_DIR / "audio_settings.json"
 DUCKING_KEY = r"Software\Microsoft\Multimedia\Audio"
 DUCKING_VALUE = "UserDuckingPreference"
 DUCKING_DO_NOTHING = 3
+
+# Global hotkeys (work from any app).
+HOTKEY_TOGGLE_CHATGPT = 1   # Ctrl+Shift+Space: show / hide ChatGPT
+HOTKEY_EXIT = 2             # Ctrl+Shift+F12: restore everything and exit
+HOTKEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+WINDOW_REFRESH_MS = 2000
 
 
 def get_ducking_preference():
@@ -88,8 +98,23 @@ class AudioController(ctk.CTk):
         self.closing = False
         self.profile_changed = False
 
+        self.window_manager = WindowManager()
+        self.hotkeys = GlobalHotkeys({
+            HOTKEY_TOGGLE_CHATGPT: (HOTKEY_MODIFIERS, VK_SPACE),
+            HOTKEY_EXIT: (HOTKEY_MODIFIERS, VK_F12),
+        })
+        self.hotkey_error = None
+
+        if not self.hotkeys.start():
+            self.hotkey_error = "Hotkeys unavailable (in use by another app)"
+
         self.build_ui()
         self.protocol("WM_DELETE_WINDOW", self.close_app)
+
+        # On by default, like the standalone window manager was.
+        self.window_switch.select()
+        self.toggle_window_manager()
+        self.after(WINDOW_REFRESH_MS, self.refresh_window_manager)
 
         if CONFIG_FILE.exists():
             self.profile_changed = True
@@ -114,14 +139,14 @@ class AudioController(ctk.CTk):
             self.content,
             text="ChatGPT Controller",
             font=("Segoe UI", 26, "bold")
-        ).pack(pady=(25, 2))
+        ).pack(pady=(12, 0))
 
         ctk.CTkLabel(
             self.content,
             text="Audio & Screenshot Controller | V2.0",
             text_color="#9CA3AF",
             font=("Segoe UI", 12)
-        ).pack(pady=(0, 18))
+        ).pack(pady=(0, 6))
 
         self.status_label = ctk.CTkLabel(
             self.content,
@@ -130,7 +155,7 @@ class AudioController(ctk.CTk):
             font=("Segoe UI", 16, "bold")
         )
 
-        self.status_label.pack(pady=5)
+        self.status_label.pack(pady=2)
 
         frame = ctk.CTkFrame(
             self.content,
@@ -138,7 +163,7 @@ class AudioController(ctk.CTk):
             corner_radius=14
         )
 
-        frame.pack(fill="x", padx=25, pady=12)
+        frame.pack(fill="x", padx=25, pady=6)
 
         self.selector = DeviceSelector(frame)
         self.selector.pack(fill="x", padx=8, pady=8)
@@ -161,28 +186,38 @@ class AudioController(ctk.CTk):
         self.meter.pack(
             fill="x",
             padx=20,
-            pady=(8, 20)
+            pady=(6, 12)
         )
 
         self.meter.set(0)
 
         self.screenshot_panel = ScreenshotPanel(self.content)
-        self.screenshot_panel.pack(fill="x", padx=25, pady=10)
+        self.screenshot_panel.pack(fill="x", padx=25, pady=6)
 
         self.shortcuts = ShortcutManager(
             self, self.screenshot_panel
         )
 
+        # Lives inside the screenshot panel so it stays visible without
+        # scrolling on scaled (125%+) displays.
         self.shortcut_switch = ctk.CTkSwitch(
-            self.content,
+            self.screenshot_panel,
             text="Enable Numpad Shortcuts",
             command=self.toggle_shortcuts
         )
-        self.shortcut_switch.pack(pady=8)
+        self.shortcut_switch.pack(
+            pady=(4, 0),
+            before=self.screenshot_panel.status
+        )
+
+        # Start and Restore side by side to save vertical space.
+        buttons = ctk.CTkFrame(self.content, fg_color="transparent")
+        buttons.pack(fill="x", padx=25, pady=(6, 0))
+        buttons.grid_columnconfigure((0, 1), weight=1, uniform="buttons")
 
         self.start_button = ctk.CTkButton(
-            self.content,
-            text="START AUDIO SHARING",
+            buttons,
+            text="START SHARING",
             font=("Segoe UI", 13, "bold"),
             height=46,
             corner_radius=9,
@@ -191,15 +226,11 @@ class AudioController(ctk.CTk):
             command=self.start_sharing
         )
 
-        self.start_button.pack(
-            fill="x",
-            padx=25,
-            pady=(8, 5)
-        )
+        self.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 5))
 
         self.restore_button = ctk.CTkButton(
-            self.content,
-            text="RESTORE NORMAL AUDIO",
+            buttons,
+            text="RESTORE AUDIO",
             font=("Segoe UI", 13, "bold"),
             height=46,
             corner_radius=9,
@@ -208,11 +239,40 @@ class AudioController(ctk.CTk):
             command=self.restore_audio
         )
 
-        self.restore_button.pack(
-            fill="x",
-            padx=25,
-            pady=5
+        self.restore_button.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+        # Window manager: one compact row below the main buttons.
+        window_frame = ctk.CTkFrame(
+            self.content,
+            fg_color="#20232B",
+            corner_radius=14
         )
+        window_frame.pack(fill="x", padx=25, pady=(8, 0))
+        window_frame.grid_columnconfigure(1, weight=1)
+
+        self.window_switch = ctk.CTkSwitch(
+            window_frame,
+            text="Pin ChatGPT on top",
+            command=self.toggle_window_manager
+        )
+        self.window_switch.grid(row=0, column=0, padx=(15, 8), pady=(10, 2), sticky="w")
+
+        self.window_toggle_button = ctk.CTkButton(
+            window_frame,
+            text="Show / Hide",
+            width=100,
+            fg_color="#374151",
+            command=self.window_manager.toggle_visibility
+        )
+        self.window_toggle_button.grid(row=0, column=2, padx=(8, 15), pady=(10, 2))
+
+        self.window_status = ctk.CTkLabel(
+            window_frame,
+            text="",
+            text_color="#9CA3AF",
+            font=("Segoe UI", 11)
+        )
+        self.window_status.grid(row=1, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
 
         ctk.CTkLabel(
             self.content,
@@ -614,6 +674,9 @@ class AudioController(ctk.CTk):
             )
         )
 
+        self.handle_hotkeys()
+        self.update_window_status()
+
         self.after(80, self.update_ui)
 
     # --------------------------------------------------
@@ -626,7 +689,54 @@ class AudioController(ctk.CTk):
         else:
             self.shortcuts.disable()
 
+    # --------------------------------------------------
+    # ChatGPT window manager
+    # --------------------------------------------------
+
+    def toggle_window_manager(self):
+        if self.window_switch.get():
+            self.window_manager.start()
+        else:
+            self.window_manager.stop()
+
+    def refresh_window_manager(self):
+        self.window_manager.refresh()
+        self.after(WINDOW_REFRESH_MS, self.refresh_window_manager)
+
+    def handle_hotkeys(self):
+        for hotkey_id in self.hotkeys.poll():
+            if hotkey_id == HOTKEY_TOGGLE_CHATGPT:
+                self.window_manager.toggle_visibility()
+            elif hotkey_id == HOTKEY_EXIT:
+                self.close_app()
+
+    def update_window_status(self):
+        status = self.hotkey_error or self.window_manager.status
+        hint = "" if self.hotkey_error else "  |  Ctrl+Shift+Space: show / hide"
+
+        if status.startswith(("Error", "Restore error", "Hotkeys")) or status.endswith("failed"):
+            color = "#EF4444"
+        elif status in ("ChatGPT pinned on top", "ChatGPT hidden"):
+            color = "#22C55E"
+        else:
+            color = "#9CA3AF"
+
+        self.window_status.configure(text=status + hint, text_color=color)
+        self.window_toggle_button.configure(
+            state="normal" if self.window_manager.active else "disabled"
+        )
+
+    def destroy(self):
+        # Put ChatGPT's window back and release the global hotkeys
+        # whenever the app really closes.
+        self.window_manager.stop()
+        self.hotkeys.stop()
+        super().destroy()
+
     def close_app(self):
+        if self.closing:
+            return
+
         self.shortcuts.disable()
 
         if not self.profile_changed and not (
@@ -639,12 +749,39 @@ class AudioController(ctk.CTk):
         self.restore_audio()
 
 
+def acquire_single_instance():
+    """Returns a mutex handle, or None if the controller is already running
+    (two copies would fight over the hotkeys, audio and ChatGPT window)."""
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, True, "Local\\ChatGPTControllerV2")
+
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+
+    return handle
+
+
 if __name__ == "__main__":
 
+    instance_mutex = acquire_single_instance()
+
+    if instance_mutex is None:
+        import tkinter.messagebox
+        tkinter.messagebox.showinfo(
+            "ChatGPT Controller",
+            "ChatGPT Controller is already running."
+        )
+        raise SystemExit(0)
+
     app = AudioController()
-    app.mainloop()
 
-
-
-
-
+    try:
+        app.mainloop()
+    finally:
+        # Safety net if the app dies without destroy(); the window state
+        # file also lets the next run restore ChatGPT.
+        app.window_manager.stop()
+        app.hotkeys.stop()

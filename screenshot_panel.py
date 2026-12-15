@@ -14,7 +14,7 @@ class ScreenshotPanel(ctk.CTkFrame):
             self,
             text="Screenshot Controls",
             font=("Segoe UI", 16, "bold")
-        ).pack(pady=8)
+        ).pack(pady=(6, 2))
 
         self.capture_button = ctk.CTkButton(
             self,
@@ -30,7 +30,7 @@ class ScreenshotPanel(ctk.CTkFrame):
             text="Ready",
             text_color="#9CA3AF"
         )
-        self.status.pack(pady=8)
+        self.status.pack(pady=(4, 6))
 
     def capture_and_copy(self):
         try:
