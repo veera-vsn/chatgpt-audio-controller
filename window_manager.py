@@ -14,6 +14,8 @@ import time
 from ctypes import wintypes
 from pathlib import Path
 
+import capture_shield
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -119,6 +121,7 @@ MOD_NOREPEAT = 0x4000
 
 VK_SPACE = 0x20
 VK_G = 0x47
+VK_H = 0x48
 VK_F12 = 0x7B
 
 WM_QUIT = 0x0012
@@ -452,6 +455,8 @@ class WindowManager:
         # Survive reconnects: they are settings, not window state.
         self.opacity = 100
         self.ghost = False
+        self.shield = False
+        self.shield_error = None
 
     def _reset(self):
         self.hwnd = None
@@ -491,6 +496,9 @@ class WindowManager:
                     self.status = "Waiting for ChatGPT"
                     return
 
+                # Shield first, before any style-change hide/show, so a
+                # freshly reconnected window never flashes into a capture.
+                self._reapply_shield()
                 self._apply_styles()
                 self._apply_effects()
                 self._update_status()
@@ -510,6 +518,40 @@ class WindowManager:
         with self._lock:
             self.ghost = bool(enabled)
             self._apply_effects_if_connected()
+
+    def set_shield(self, enabled):
+        """Hide the pinned ChatGPT window from screen sharing, recording and
+        screenshots (SetWindowDisplayAffinity). It stays visible on the
+        physical monitor. A no-op until ChatGPT is connected; refresh()
+        re-applies it whenever the window (re)connects."""
+        with self._lock:
+            self.shield = bool(enabled)
+            self.shield_error = None
+            self._apply_shield_if_connected()
+
+    def _apply_shield_if_connected(self):
+        if not self.active:
+            return
+
+        try:
+            if self._has_valid_window():
+                capture_shield.set_hidden(self.hwnd, self.shield)
+                self.shield_error = None
+        except OSError as e:
+            self.shield_error = str(e)
+
+    def _reapply_shield(self):
+        """Called from refresh(): if shielding is on, make sure the current
+        ChatGPT window is excluded from capture. Cheap (just a status read)
+        when already applied; re-injects after a reconnect to a new window."""
+        if not self.shield:
+            return
+
+        try:
+            capture_shield.set_hidden(self.hwnd, True)
+            self.shield_error = None
+        except OSError as e:
+            self.shield_error = str(e)
 
     def effective_opacity(self):
         if self.ghost and self.opacity >= 100:
@@ -682,15 +724,23 @@ class WindowManager:
         )
 
     def _show(self):
-        # Apply styles while still hidden: no flicker, no focus loss.
+        # Apply styles AND the capture shield while still hidden, so the
+        # window is already excluded from capture the instant it appears:
+        # otherwise it flashes into a screen share until the next refresh.
         self._apply_styles()
         self._apply_effects()
+        self._reapply_shield()
 
         # SW_RESTORE only when minimized; it would un-maximize otherwise.
         user32.ShowWindow(
             self.hwnd,
             SW_RESTORE if user32.IsIconic(self.hwnd) else SW_SHOW)
         force_foreground(self.hwnd)
+
+        # Re-assert after showing too: Chromium can recreate its render
+        # surface (a child window) on show, and a new child would not carry
+        # the exclusion. Covers those before the first frame is captured.
+        self._reapply_shield()
 
         visible = bool(user32.IsWindowVisible(self.hwnd))
         self.hidden_by_us = not visible
@@ -705,6 +755,12 @@ class WindowManager:
         minimized = bool(user32.IsIconic(hwnd))
         restore_visibility = visible or self.hidden_by_us
         restored = False
+
+        # Put the window back into screen capture if we had excluded it.
+        try:
+            capture_shield.set_hidden(hwnd, False)
+        except OSError:
+            pass
 
         try:
             current = read_style(hwnd)
