@@ -102,9 +102,6 @@ MANAGED_STYLES = TASKBAR_STYLES | EFFECT_STYLES
 LWA_ALPHA = 0x2
 RDW_REPAINT = 0x0001 | 0x0004 | 0x0080 | 0x0400  # INVALIDATE ERASE ALLCHILDREN FRAME
 
-# Ghost mode at 100% opacity would be an invisible-to-the-mouse but solid
-# window, which is confusing: it uses this opacity instead.
-GHOST_DEFAULT_OPACITY = 60
 MIN_OPACITY = 20
 
 HWND_TOPMOST = wintypes.HWND(-1)
@@ -179,6 +176,22 @@ def set_topmost(hwnd, enabled):
             0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def set_window_chrome(hwnd, tool_window=True, snappable=False):
+    """For the app's OWN window. Optionally keep it off the taskbar and
+    Alt+Tab (WS_EX_TOOLWINDOW, no WS_EX_APPWINDOW) and remove the Windows 11
+    snap bar (WS_MAXIMIZEBOX). The caller hides / shows the window around
+    this call so the taskbar notices the change."""
+    ex = read_style(hwnd)
+    desired_ex = ((ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW) if tool_window else ex
+    if desired_ex != ex:
+        write_style(hwnd, desired_ex)
+
+    st = read_style(hwnd, GWL_STYLE)
+    desired_st = st if snappable else (st & ~WS_MAXIMIZEBOX)
+    if desired_st != st:
+        write_style(hwnd, desired_st, GWL_STYLE)
 
 
 def window_pid(hwnd):
@@ -561,8 +574,9 @@ class WindowManager:
             self.shield_error = str(e)
 
     def effective_opacity(self):
-        if self.ghost and self.opacity >= 100:
-            return GHOST_DEFAULT_OPACITY
+        # Opacity is driven solely by the slider now; ghost mode no longer
+        # changes it. Click-through still needs a layered window, so ghost at
+        # 100% keeps full opacity (alpha 255) - see _apply_effects.
         return self.opacity
 
     def toggle_visibility(self):
@@ -696,7 +710,9 @@ class WindowManager:
         taskbar styles."""
         current = read_style(self.hwnd)
         opacity = self.effective_opacity()
-        layered = opacity < 100
+        # Click-through (WS_EX_TRANSPARENT) only works on a layered window, so
+        # ghost forces the layer on even at 100% (fully opaque, alpha 255).
+        layered = opacity < 100 or self.ghost
 
         desired = (
             (current & ~EFFECT_STYLES)

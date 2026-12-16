@@ -85,10 +85,15 @@ KEYS_SETTLE_S = 0.15
 
 class ScreenshotPanel(ctk.CTkFrame):
 
-    def __init__(self, master, find_chatgpt):
+    def __init__(self, master, find_chatgpt, apply_ghost=None, is_ghost=None):
         super().__init__(master)
         self.kb = Controller()  # Keyboard controller for simulating keys
         self.find_chatgpt = find_chatgpt
+        # Numpad 6 toggles click-through: these let the panel drive the
+        # controller's ghost state and read it back. Defaults keep the panel
+        # usable on its own (no-op toggle).
+        self.apply_ghost = apply_ghost or (lambda enabled: None)
+        self.is_ghost = is_ghost or (lambda: False)
         self._send_pending = False  # capture + send waiting for upload
         self._cancel_send_wait = None
         self._cancel_mic_wait = None
@@ -489,20 +494,41 @@ class ScreenshotPanel(ctk.CTkFrame):
         )
 
     # --------------------------------------------------
-    # Numpad 6: type into ChatGPT (also in ghost mode)
+    # Numpad 6: toggle click-through (type-through) on ChatGPT
     # --------------------------------------------------
 
-    def focus_for_typing(self):
-        """Gives ChatGPT's message box the keyboard focus and keeps it
-        there, so you can type even while clicks pass through ChatGPT
-        (ghost mode). Click any other app to leave."""
+    def toggle_type_through(self):
+        """Numpad 6 toggle. First press turns ON click-through (ghost) and
+        drops the keyboard cursor into ChatGPT's message box, so you can type
+        straight through to the app underneath. Press again to turn it OFF
+        (clicks hit ChatGPT normally again). The other numpad shortcuts keep
+        working in either state."""
         hwnd = self.find_chatgpt()
 
         if not hwnd:
             self.set_status(
-                "ChatGPT not open or hidden (Ctrl+Shift+Space)", "#EF4444")
+                "Pin ChatGPT first (Ctrl+Shift+Space)", "#EF4444")
             return
 
+        if self.is_ghost():
+            # Already on: turn click-through off and leave it clickable.
+            self.apply_ghost(False)
+            self.set_status("Click-through OFF (ChatGPT is clickable)")
+            return
+
+        # Turn click-through on, then focus the box so typing works at once.
+        self.apply_ghost(True)
+        focused = self._focus_message_box(hwnd)
+
+        if focused:
+            self.set_status("Click-through ON - type here (Numpad 6 to undo)")
+        else:
+            self.set_status(
+                "Click-through ON (couldn't focus the box)", "#F59E0B")
+
+    def _focus_message_box(self, hwnd):
+        """Foreground ChatGPT and put the caret in its message box. Returns
+        True if the box took focus."""
         if user32.GetForegroundWindow() == hwnd:
             focused = reactivate(hwnd)
         else:
@@ -511,8 +537,4 @@ class ScreenshotPanel(ctk.CTkFrame):
         time.sleep(FOCUS_SETTLE_S)
         box = focus_message_box(hwnd) if focused else False
         log(f"'type'  focused={focused}  message_box={box}")
-
-        if focused and box is not False:
-            self.set_status("Type in ChatGPT now (click another app to leave)")
-        else:
-            self.set_status("Could not focus ChatGPT", "#EF4444")
+        return bool(focused) and box is not False
