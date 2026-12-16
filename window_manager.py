@@ -123,8 +123,10 @@ MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
 
 VK_SPACE = 0x20
+VK_C = 0x43
 VK_G = 0x47
 VK_H = 0x48
+VK_X = 0x58
 VK_F12 = 0x7B
 
 WM_QUIT = 0x0012
@@ -593,6 +595,27 @@ class WindowManager:
                     self._hide()
                 else:
                     self._show()
+
+            except OSError as e:
+                self.status = f"Error: {e}"
+
+    def set_visible(self, visible):
+        """Force ChatGPT shown or hidden (not a toggle). Used by the panic
+        key. A no-op if it is already in that state or not connected."""
+        with self._lock:
+            if not self.active:
+                return
+
+            try:
+                if not self._connect():
+                    return
+
+                is_visible = bool(user32.IsWindowVisible(self.hwnd))
+
+                if visible and not is_visible:
+                    self._show()
+                elif not visible and is_visible:
+                    self._hide()
 
             except OSError as e:
                 self.status = f"Error: {e}"

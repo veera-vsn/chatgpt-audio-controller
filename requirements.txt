@@ -7,3 +7,4 @@ mss
 pillow
 pywin32
 pynput
+psutil

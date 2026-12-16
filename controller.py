@@ -16,9 +16,11 @@ from shortcut_manager import ShortcutManager
 from audio_devices import get_audio_devices, get_default_device
 from window_manager import (
     WindowManager, GlobalHotkeys, MIN_OPACITY, set_window_chrome, set_topmost,
-    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_G, VK_H, VK_F12
+    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT,
+    VK_SPACE, VK_C, VK_G, VK_H, VK_X, VK_F12
 )
 import capture_shield
+import screenshare_detector
 
 
 ctk.set_appearance_mode("dark")
@@ -71,8 +73,11 @@ HOTKEY_TOGGLE_CHATGPT = 1   # Ctrl+Shift+Space: show / hide ChatGPT
 HOTKEY_EXIT = 2             # Ctrl+Shift+F12: restore everything and exit
 HOTKEY_GHOST = 3            # Ctrl+Shift+G: ghost mode on / off
 HOTKEY_SHIELD = 4          # Ctrl+Shift+H: hide from screen share on / off
+HOTKEY_FRONT = 5           # Ctrl+Shift+C: bring the controller to the front
+HOTKEY_PANIC = 6           # Ctrl+Shift+X: panic - shield + hide everything
 HOTKEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
 WINDOW_REFRESH_MS = 2000
+SCREENSHARE_CHECK_MS = 2500
 
 
 def get_ducking_preference():
@@ -120,6 +125,8 @@ class AudioController(ctk.CTk):
         self.closing = False
         self.profile_changed = False
         self.own_shield_error = None
+        self.shield_auto = False   # shield was turned on by auto-hide, not by hand
+        self.panicked = False      # panic key has hidden everything
 
         self.window_manager = WindowManager()
         self.hotkeys = GlobalHotkeys({
@@ -127,6 +134,8 @@ class AudioController(ctk.CTk):
             HOTKEY_EXIT: (HOTKEY_MODIFIERS, VK_F12),
             HOTKEY_GHOST: (HOTKEY_MODIFIERS, VK_G),
             HOTKEY_SHIELD: (HOTKEY_MODIFIERS, VK_H),
+            HOTKEY_FRONT: (HOTKEY_MODIFIERS, VK_C),
+            HOTKEY_PANIC: (HOTKEY_MODIFIERS, VK_X),
         })
         self.hotkey_error = None
 
@@ -144,6 +153,12 @@ class AudioController(ctk.CTk):
         self.window_switch.select()
         self.toggle_window_manager()
         self.after(WINDOW_REFRESH_MS, self.refresh_window_manager)
+
+        # Auto-hide on screen share: on by default.
+        self.capture_apps = []
+        self.auto_hide = True
+        self.auto_hide_switch.select()
+        self.after(SCREENSHARE_CHECK_MS, self.check_screenshare)
 
         if CONFIG_FILE.exists():
             self.profile_changed = True
@@ -185,6 +200,13 @@ class AudioController(ctk.CTk):
         )
 
         self.status_label.pack(pady=2)
+
+        # Mode indicator: at-a-glance chips for the protective modes.
+        self.indicator_frame = ctk.CTkFrame(self.content, fg_color="transparent")
+        self.indicator_frame.pack(pady=(0, 4))
+        self.chip_pinned = self._make_chip("Pinned")
+        self.chip_ghost = self._make_chip("Click-through")
+        self.chip_shield = self._make_chip("Shield")
 
         frame = ctk.CTkFrame(
             self.content,
@@ -347,7 +369,16 @@ class AudioController(ctk.CTk):
             command=self.toggle_shield
         )
         self.shield_switch.grid(
-            row=2, column=0, columnspan=3, padx=(15, 8), pady=(6, 2), sticky="w")
+            row=2, column=0, padx=(15, 8), pady=(6, 2), sticky="w")
+
+        # Auto-enable the shield when a screen-sharing app is detected.
+        self.auto_hide_switch = ctk.CTkSwitch(
+            window_frame,
+            text="Auto-hide on screen share",
+            command=self.toggle_auto_hide
+        )
+        self.auto_hide_switch.grid(
+            row=2, column=1, columnspan=2, padx=(8, 15), pady=(6, 2), sticky="e")
 
         self.window_status.configure(wraplength=440, justify="left")
         self.window_status.grid(row=3, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
@@ -754,6 +785,7 @@ class AudioController(ctk.CTk):
 
         self.handle_hotkeys()
         self.update_window_status()
+        self.update_mode_indicator()
 
         self.after(80, self.update_ui)
 
@@ -846,11 +878,11 @@ class AudioController(ctk.CTk):
         except OSError:
             pass
 
-    def toggle_shield(self):
+    def _apply_shield(self, hidden):
         """Hide / unhide this controller window AND the ChatGPT window from
         screen sharing, recording and screenshots. Both stay visible on the
         physical monitor."""
-        hidden = bool(self.shield_switch.get())
+        hidden = bool(hidden)
         self.own_shield_error = None
 
         # This controller's own window (same process: a direct call).
@@ -862,6 +894,85 @@ class AudioController(ctk.CTk):
 
         # The ChatGPT window (another process: handled in the window manager).
         self.window_manager.set_shield(hidden)
+
+    def set_shield_state(self, hidden):
+        """Turn shielding on / off from code (auto-hide, panic) and keep the
+        switch in sync."""
+        hidden = bool(hidden)
+
+        if hidden:
+            self.shield_switch.select()
+        else:
+            self.shield_switch.deselect()
+
+        self._apply_shield(hidden)
+
+    def toggle_shield(self):
+        # Manual switch / Ctrl+Shift+H: the user is in control now, so this is
+        # no longer an auto-enabled shield.
+        self.shield_auto = False
+        self._apply_shield(bool(self.shield_switch.get()))
+
+    def toggle_auto_hide(self):
+        self.auto_hide = bool(self.auto_hide_switch.get())
+
+    def check_screenshare(self):
+        """Poll for screen-sharing apps and, if auto-hide is on, raise the
+        shield while any is running. The scan is ~2 ms, so it runs on the UI
+        thread (Tk is not thread-safe)."""
+        if self.closing:
+            return
+
+        try:
+            apps = screenshare_detector.detected_apps() if self.auto_hide else []
+        except Exception:
+            apps = []
+
+        self._apply_screenshare(apps)
+        self.after(SCREENSHARE_CHECK_MS, self.check_screenshare)
+
+    def _apply_screenshare(self, apps):
+        self.capture_apps = apps
+
+        if not self.auto_hide:
+            return
+
+        if apps and not self.shield_switch.get():
+            # A capture app appeared: shield up automatically.
+            self.shield_auto = True
+            self.set_shield_state(True)
+        elif not apps and self.shield_switch.get() and self.shield_auto:
+            # The app(s) closed and we were the ones who enabled it: drop it.
+            self.shield_auto = False
+            self.set_shield_state(False)
+
+    def bring_to_front(self):
+        """Ctrl+Shift+C: make sure the controller is visible and on top."""
+        try:
+            self.deiconify()
+            self.panicked = False
+            self.lift()
+            set_topmost(capture_shield.top_level(self.winfo_id()), True)
+            self.focus_force()
+        except Exception:
+            pass
+
+    def toggle_panic(self):
+        """Ctrl+Shift+X: instantly shield everything and hide it from view;
+        press again to bring it all back."""
+        if not self.panicked:
+            self.set_shield_state(True)          # exclude from capture first
+            self.window_manager.set_visible(False)  # hide ChatGPT
+            self.withdraw()                      # hide the controller
+            self.panicked = True
+        else:
+            self.deiconify()
+            self.window_manager.set_visible(True)
+            try:
+                set_topmost(capture_shield.top_level(self.winfo_id()), True)
+            except OSError:
+                pass
+            self.panicked = False
 
     def toggle_mic_after_send(self, save=True):
         self.screenshot_panel.mic_after_send = bool(self.mic_switch.get())
@@ -883,12 +994,36 @@ class AudioController(ctk.CTk):
                 self.ghost_switch.toggle()  # runs toggle_ghost
             elif hotkey_id == HOTKEY_SHIELD:
                 self.shield_switch.toggle()  # runs toggle_shield
+            elif hotkey_id == HOTKEY_FRONT:
+                self.bring_to_front()
+            elif hotkey_id == HOTKEY_PANIC:
+                self.toggle_panic()
+
+    def _make_chip(self, text):
+        chip = ctk.CTkLabel(
+            self.indicator_frame, text=text, font=("Segoe UI", 11, "bold"),
+            fg_color="#2A2E37", corner_radius=10, text_color="#6B7280",
+            width=92, height=22)
+        chip.pack(side="left", padx=4)
+        return chip
+
+    def _set_chip(self, chip, on, color="#22C55E"):
+        if on:
+            chip.configure(fg_color=color, text_color="#0B0D10")
+        else:
+            chip.configure(fg_color="#2A2E37", text_color="#6B7280")
+
+    def update_mode_indicator(self):
+        self._set_chip(self.chip_pinned, self.window_manager.active)
+        self._set_chip(self.chip_ghost, self.window_manager.ghost)
+        self._set_chip(self.chip_shield, bool(self.shield_switch.get()))
 
     def update_window_status(self):
         status = self.hotkey_error or self.window_manager.status
         hint = "" if self.hotkey_error else (
-            "  |  Ctrl+Shift+Space: show / hide  |  Ctrl+Shift+G: ghost"
-            "  |  Ctrl+Shift+H: hide from share")
+            "  |  Ctrl+Shift+Space: show/hide  |  Ctrl+Shift+G: ghost"
+            "  |  Ctrl+Shift+H: hide from share  |  Ctrl+Shift+C: front"
+            "  |  Ctrl+Shift+X: panic")
 
         if self.window_manager.ghost and status == "ChatGPT pinned on top":
             status = "Ghost mode: clicks pass through (Numpad 6 to type)"
@@ -901,12 +1036,21 @@ class AudioController(ctk.CTk):
         elif self.shield_switch.get() and status == "ChatGPT pinned on top":
             status = "Hidden from screen share (visible on this monitor)"
 
+        # Note which screen-sharing app triggered (or could trigger) auto-hide.
+        if not shield_error and self.capture_apps:
+            apps = ", ".join(self.capture_apps)
+            if self.shield_auto:
+                status = f"{apps} detected - shield auto-on"
+            else:
+                hint = f"  |  {apps} running"
+
         if (status.startswith(("Error", "Restore error", "Hotkeys"))
                 or status.endswith("failed")
                 or "failed:" in status):
             color = "#EF4444"
         elif (status in ("ChatGPT pinned on top", "ChatGPT hidden")
-                or status.startswith(("Ghost", "Hidden from"))):
+                or status.startswith(("Ghost", "Hidden from"))
+                or "shield auto-on" in status):
             color = "#22C55E"
         else:
             color = "#9CA3AF"
