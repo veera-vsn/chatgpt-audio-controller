@@ -1,3 +1,4 @@
+import ctypes
 from threading import Event
 
 from pynput import keyboard
@@ -6,6 +7,16 @@ from screenshot_panel import log
 
 # Set to True to print every key the hook sees (vk code + flags) to the console.
 DEBUG = False
+
+# For the no-numpad fallback: read the live state of Ctrl and Alt.
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+VK_CONTROL = 0x11
+VK_MENU = 0x12  # Alt
+
+
+def _mod_down(vk):
+    return bool(_user32.GetAsyncKeyState(vk) & 0x8000)
 
 # Windows low-level keyboard hook constants
 WM_KEYDOWN = 0x0100
@@ -52,11 +63,19 @@ TYPE_KEYS = {
     (0x66, False),  # VK_NUMPAD6  (Num Lock ON)
     (0x27, True),   # VK_RIGHT from numpad 6 (Num Lock OFF)
 }
-# No numpad on your keyboard? Use function keys instead, e.g.:
-# DICTATION_KEYS = {(0x76, False)} # F7
-# CAPTURE_KEYS = {(0x77, False)}  # F8
-# PASTE_KEYS = {(0x78, False)}    # F9
-# ENTER_KEYS = {(0x79, False)}    # F10
+# No-numpad fallback: Ctrl+Alt+<number-row digit> maps to the same actions,
+# for laptops without a numpad. Active only when "No-numpad mode" is on, and
+# only while both Ctrl and Alt are held, so it never eats a normal digit.
+#   number-row VK -> action name
+FALLBACK_KEYS = {
+    0x31: "dictation",     # Ctrl+Alt+1
+    0x32: "capture",       # Ctrl+Alt+2
+    0x33: "paste",         # Ctrl+Alt+3
+    0x34: "capture_send",  # Ctrl+Alt+4
+    0x35: "selection",     # Ctrl+Alt+5
+    0x36: "type",          # Ctrl+Alt+6
+    0x30: "enter",         # Ctrl+Alt+0
+}
 
 
 def _match(bindings, vk, extended):
@@ -81,8 +100,50 @@ class ShortcutManager:
         self.selection_requested = Event()
         self.type_requested = Event()
         self._held = set()  # ignore auto-repeat while a key is held down
+        self.no_numpad = False  # also accept Ctrl+Alt+<digit> fallbacks
+
+        # action name -> event, for the Ctrl+Alt fallback lookup
+        self._events = {
+            "dictation": self.dictation_requested,
+            "capture": self.capture_requested,
+            "paste": self.paste_requested,
+            "enter": self.enter_requested,
+            "capture_send": self.capture_send_requested,
+            "selection": self.selection_requested,
+            "type": self.type_requested,
+        }
+        # numpad bindings -> event
+        self._numpad_map = (
+            (DICTATION_KEYS, self.dictation_requested),
+            (CAPTURE_KEYS, self.capture_requested),
+            (PASTE_KEYS, self.paste_requested),
+            (ENTER_KEYS, self.enter_requested),
+            (CAPTURE_SEND_KEYS, self.capture_send_requested),
+            (SELECTION_KEYS, self.selection_requested),
+            (TYPE_KEYS, self.type_requested),
+        )
 
         self.root.after(50, self.process_events)
+
+    def set_no_numpad(self, enabled):
+        """Enable / disable the Ctrl+Alt+<number> fallback shortcuts."""
+        self.no_numpad = bool(enabled)
+        self._held.clear()
+
+    def _resolve_event(self, vk, extended):
+        """The Event for this key, or None. Numpad bindings are always live;
+        Ctrl+Alt+<digit> fallbacks only when no-numpad mode is on and the key
+        we already caught on its way down (so the matching key-up is also
+        suppressed), or Ctrl and Alt are both held right now."""
+        for bindings, event in self._numpad_map:
+            if _match(bindings, vk, extended):
+                return event
+
+        if self.no_numpad and vk in FALLBACK_KEYS:
+            if vk in self._held or (_mod_down(VK_CONTROL) and _mod_down(VK_MENU)):
+                return self._events[FALLBACK_KEYS[vk]]
+
+        return None
 
     def enable(self):
         if self.enabled:
@@ -105,21 +166,9 @@ class ShortcutManager:
             vk = data.vkCode
             extended = bool(data.flags & LLKHF_EXTENDED)
 
-            if _match(DICTATION_KEYS, vk, extended):
-                event = self.dictation_requested
-            elif _match(CAPTURE_KEYS, vk, extended):
-                event = self.capture_requested
-            elif _match(PASTE_KEYS, vk, extended):
-                event = self.paste_requested
-            elif _match(ENTER_KEYS, vk, extended):
-                event = self.enter_requested
-            elif _match(CAPTURE_SEND_KEYS, vk, extended):
-                event = self.capture_send_requested
-            elif _match(SELECTION_KEYS, vk, extended):
-                event = self.selection_requested
-            elif _match(TYPE_KEYS, vk, extended):
-                event = self.type_requested
-            else:
+            event = self._resolve_event(vk, extended)
+
+            if event is None:
                 return True  # not ours, let it through untouched
 
             if msg in DOWN_MESSAGES:
