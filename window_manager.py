@@ -81,8 +81,14 @@ for _dll, _functions in _PROTOTYPES.items():
         _function.restype = _restype
         _function.argtypes = _argtypes
 
+GWL_STYLE = -16
 GWL_EXSTYLE = -20
 GW_OWNER = 4
+
+# Regular window styles. Windows 11 shows the Snap Layouts / Snap Assist bar
+# only for windows that can be maximised, so dropping WS_MAXIMIZEBOX opts the
+# pinned ChatGPT window out of the snap bar while leaving it resizable.
+WS_MAXIMIZEBOX = 0x00010000
 
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TRANSPARENT = 0x00000020   # with LAYERED: mouse clicks pass through
@@ -146,9 +152,9 @@ def _int_to_style(value):
     return value - 0x100000000 if value & 0x80000000 else value
 
 
-def read_style(hwnd):
+def read_style(hwnd, which=GWL_EXSTYLE):
     ctypes.set_last_error(0)
-    result = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    result = user32.GetWindowLongW(hwnd, which)
     error = ctypes.get_last_error()
 
     if result == 0 and error != 0:
@@ -157,9 +163,9 @@ def read_style(hwnd):
     return _style_to_int(result)
 
 
-def write_style(hwnd, style):
+def write_style(hwnd, style, which=GWL_EXSTYLE):
     ctypes.set_last_error(0)
-    result = user32.SetWindowLongW(hwnd, GWL_EXSTYLE, _int_to_style(style))
+    result = user32.SetWindowLongW(hwnd, which, _int_to_style(style))
     error = ctypes.get_last_error()
 
     if result == 0 and error != 0:
@@ -462,6 +468,7 @@ class WindowManager:
         self.hwnd = None
         self.pid = 0
         self.original_style = 0
+        self.original_wstyle = 0
         self.hidden_by_us = False
         self.was_minimized = False
         self._applied_alpha = None
@@ -624,14 +631,28 @@ class WindowManager:
 
         pid = window_pid(hwnd)
         style = read_style(hwnd)  # raises before anything is assigned
+        wstyle = read_style(hwnd, GWL_STYLE)
 
         self.hwnd = hwnd
         self.pid = pid
         self.original_style = style
+        self.original_wstyle = wstyle
         self._save_state()
         return True
 
+    def _disable_snap(self):
+        """Drop WS_MAXIMIZEBOX so Windows 11 does not pop its Snap Layouts /
+        Snap Assist bar when the pinned window is grabbed and dragged. The
+        window stays resizable. No hide / show or frame change is needed:
+        the snap UI reads the live style when the drag begins."""
+        current = read_style(self.hwnd, GWL_STYLE)
+
+        if current & WS_MAXIMIZEBOX:
+            write_style(self.hwnd, current & ~WS_MAXIMIZEBOX, GWL_STYLE)
+
     def _apply_styles(self):
+        self._disable_snap()
+
         current = read_style(self.hwnd)
         desired = (current | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
 
@@ -762,6 +783,15 @@ class WindowManager:
         except OSError:
             pass
 
+        # Restore WS_MAXIMIZEBOX (and so the snap bar) if we removed it.
+        try:
+            if self.original_wstyle & WS_MAXIMIZEBOX:
+                wstyle = read_style(hwnd, GWL_STYLE)
+                if not (wstyle & WS_MAXIMIZEBOX):
+                    write_style(hwnd, wstyle | WS_MAXIMIZEBOX, GWL_STYLE)
+        except OSError:
+            pass
+
         try:
             current = read_style(hwnd)
             restored_style = (
@@ -821,6 +851,12 @@ class WindowManager:
         self.hwnd = hwnd
         self.pid = pid
         self.original_style = original_style
+        # Older state files predate this key: assume the window had a maximise
+        # box (the usual case) so restore re-adds it and the snap bar returns.
+        try:
+            self.original_wstyle = int(state.get("original_wstyle", WS_MAXIMIZEBOX))
+        except (ValueError, TypeError):
+            self.original_wstyle = WS_MAXIMIZEBOX
         self.hidden_by_us = bool(state.get("hidden_by_us"))
         self.was_minimized = bool(state.get("was_minimized"))
         return True
@@ -832,6 +868,7 @@ class WindowManager:
                 "hwnd": self.hwnd,
                 "pid": self.pid,
                 "original_style": self.original_style,
+                "original_wstyle": self.original_wstyle,
                 "hidden_by_us": self.hidden_by_us,
                 "was_minimized": self.was_minimized,
             }), encoding="utf-8")
