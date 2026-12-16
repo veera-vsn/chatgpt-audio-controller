@@ -16,8 +16,9 @@ from shortcut_manager import ShortcutManager
 from audio_devices import get_audio_devices, get_default_device
 from window_manager import (
     WindowManager, GlobalHotkeys, MIN_OPACITY,
-    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_G, VK_F12
+    MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_G, VK_H, VK_F12
 )
+import capture_shield
 
 
 ctk.set_appearance_mode("dark")
@@ -69,6 +70,7 @@ DUCKING_DO_NOTHING = 3
 HOTKEY_TOGGLE_CHATGPT = 1   # Ctrl+Shift+Space: show / hide ChatGPT
 HOTKEY_EXIT = 2             # Ctrl+Shift+F12: restore everything and exit
 HOTKEY_GHOST = 3            # Ctrl+Shift+G: ghost mode on / off
+HOTKEY_SHIELD = 4          # Ctrl+Shift+H: hide from screen share on / off
 HOTKEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
 WINDOW_REFRESH_MS = 2000
 
@@ -117,12 +119,14 @@ class AudioController(ctk.CTk):
         self.restoring = False
         self.closing = False
         self.profile_changed = False
+        self.own_shield_error = None
 
         self.window_manager = WindowManager()
         self.hotkeys = GlobalHotkeys({
             HOTKEY_TOGGLE_CHATGPT: (HOTKEY_MODIFIERS, VK_SPACE),
             HOTKEY_EXIT: (HOTKEY_MODIFIERS, VK_F12),
             HOTKEY_GHOST: (HOTKEY_MODIFIERS, VK_G),
+            HOTKEY_SHIELD: (HOTKEY_MODIFIERS, VK_H),
         })
         self.hotkey_error = None
 
@@ -333,8 +337,17 @@ class AudioController(ctk.CTk):
         )
         self.opacity_label.grid(row=1, column=2, padx=(8, 15), pady=(6, 2))
 
+        # Hide from screen share / recording / screenshots.
+        self.shield_switch = ctk.CTkSwitch(
+            window_frame,
+            text="Hide from screen share",
+            command=self.toggle_shield
+        )
+        self.shield_switch.grid(
+            row=2, column=0, columnspan=3, padx=(15, 8), pady=(6, 2), sticky="w")
+
         self.window_status.configure(wraplength=440, justify="left")
-        self.window_status.grid(row=2, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
+        self.window_status.grid(row=3, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
 
         ctk.CTkLabel(
             self.content,
@@ -804,6 +817,23 @@ class AudioController(ctk.CTk):
         self.window_manager.set_ghost(bool(self.ghost_switch.get()))
         self.update_opacity_label()
 
+    def toggle_shield(self):
+        """Hide / unhide this controller window AND the ChatGPT window from
+        screen sharing, recording and screenshots. Both stay visible on the
+        physical monitor."""
+        hidden = bool(self.shield_switch.get())
+        self.own_shield_error = None
+
+        # This controller's own window (same process: a direct call).
+        try:
+            capture_shield.set_hidden(
+                capture_shield.top_level(self.winfo_id()), hidden)
+        except OSError as e:
+            self.own_shield_error = str(e)
+
+        # The ChatGPT window (another process: handled in the window manager).
+        self.window_manager.set_shield(hidden)
+
     def toggle_mic_after_send(self, save=True):
         self.screenshot_panel.mic_after_send = bool(self.mic_switch.get())
 
@@ -822,18 +852,32 @@ class AudioController(ctk.CTk):
                 self.close_app()
             elif hotkey_id == HOTKEY_GHOST and self.window_manager.active:
                 self.ghost_switch.toggle()  # runs toggle_ghost
+            elif hotkey_id == HOTKEY_SHIELD:
+                self.shield_switch.toggle()  # runs toggle_shield
 
     def update_window_status(self):
         status = self.hotkey_error or self.window_manager.status
         hint = "" if self.hotkey_error else (
-            "  |  Ctrl+Shift+Space: show / hide  |  Ctrl+Shift+G: ghost")
+            "  |  Ctrl+Shift+Space: show / hide  |  Ctrl+Shift+G: ghost"
+            "  |  Ctrl+Shift+H: hide from share")
 
         if self.window_manager.ghost and status == "ChatGPT pinned on top":
             status = "Ghost mode: clicks pass through (Numpad 6 to type)"
 
-        if status.startswith(("Error", "Restore error", "Hotkeys")) or status.endswith("failed"):
+        # A shield error (e.g. 32-bit ChatGPT, old Windows) takes priority.
+        shield_error = self.own_shield_error or self.window_manager.shield_error
+        if shield_error and self.shield_switch.get():
+            status = f"Hide from share failed: {shield_error}"
+            hint = ""
+        elif self.shield_switch.get() and status == "ChatGPT pinned on top":
+            status = "Hidden from screen share (visible on this monitor)"
+
+        if (status.startswith(("Error", "Restore error", "Hotkeys"))
+                or status.endswith("failed")
+                or "failed:" in status):
             color = "#EF4444"
-        elif status in ("ChatGPT pinned on top", "ChatGPT hidden") or status.startswith("Ghost"):
+        elif (status in ("ChatGPT pinned on top", "ChatGPT hidden")
+                or status.startswith(("Ghost", "Hidden from"))):
             color = "#22C55E"
         else:
             color = "#9CA3AF"
