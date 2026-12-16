@@ -265,6 +265,17 @@ class AudioController(ctk.CTk):
             before=self.screenshot_panel.status
         )
 
+        # No-numpad mode: use Ctrl+Alt+<number> instead of the numpad keys.
+        self.no_numpad_switch = ctk.CTkSwitch(
+            self.screenshot_panel,
+            text="No-numpad mode (Ctrl+Alt+number)",
+            command=self.toggle_no_numpad
+        )
+        self.no_numpad_switch.pack(
+            pady=(4, 0),
+            before=self.screenshot_panel.status
+        )
+
         self.mic_switch = ctk.CTkSwitch(
             self.screenshot_panel,
             text="Mic on after send (Numpad 0 / 4)",
@@ -799,6 +810,12 @@ class AudioController(ctk.CTk):
         else:
             self.shortcuts.disable()
 
+    def toggle_no_numpad(self, save=True):
+        self.shortcuts.set_no_numpad(bool(self.no_numpad_switch.get()))
+
+        if save:
+            self.save_window_settings()
+
     # --------------------------------------------------
     # ChatGPT window manager
     # --------------------------------------------------
@@ -829,9 +846,17 @@ class AudioController(ctk.CTk):
 
         self.toggle_mic_after_send(save=False)
 
+        if self.ui_settings.get("no_numpad", False):
+            self.no_numpad_switch.select()
+        else:
+            self.no_numpad_switch.deselect()
+
+        self.toggle_no_numpad(save=False)
+
     def save_window_settings(self):
         self.ui_settings["opacity"] = self.window_manager.opacity
         self.ui_settings["mic_after_send"] = bool(self.mic_switch.get())
+        self.ui_settings["no_numpad"] = bool(self.no_numpad_switch.get())
         save_ui_settings(self.ui_settings)
 
     def change_opacity(self, value, save=True):
@@ -1026,7 +1051,7 @@ class AudioController(ctk.CTk):
             "  |  Ctrl+Shift+X: panic")
 
         if self.window_manager.ghost and status == "ChatGPT pinned on top":
-            status = "Ghost mode: clicks pass through (Numpad 6 to type)"
+            status = "Ghost mode: clicks pass through (Numpad 6 / Ctrl+Alt+6 to type)"
 
         # A shield error (e.g. 32-bit ChatGPT, old Windows) takes priority.
         shield_error = self.own_shield_error or self.window_manager.shield_error
