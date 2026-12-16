@@ -15,7 +15,7 @@ from screenshot_panel import ScreenshotPanel
 from shortcut_manager import ShortcutManager
 from audio_devices import get_audio_devices, get_default_device
 from window_manager import (
-    WindowManager, GlobalHotkeys, MIN_OPACITY,
+    WindowManager, GlobalHotkeys, MIN_OPACITY, set_window_chrome, set_topmost,
     MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT, VK_SPACE, VK_G, VK_H, VK_F12
 )
 import capture_shield
@@ -138,6 +138,7 @@ class AudioController(ctk.CTk):
         self.build_ui()
         self.protocol("WM_DELETE_WINDOW", self.close_app)
         self.load_window_settings()
+        self.after(0, self.apply_own_window_chrome)
 
         # On by default, like the standalone window manager was.
         self.window_switch.select()
@@ -220,7 +221,9 @@ class AudioController(ctk.CTk):
         self.meter.set(0)
 
         self.screenshot_panel = ScreenshotPanel(
-            self.content, self.window_manager.find_chatgpt
+            self.content, self.window_manager.find_chatgpt,
+            apply_ghost=self.apply_ghost,
+            is_ghost=lambda: self.window_manager.ghost,
         )
         self.screenshot_panel.pack(fill="x", padx=25, pady=6)
 
@@ -817,6 +820,32 @@ class AudioController(ctk.CTk):
         self.window_manager.set_ghost(bool(self.ghost_switch.get()))
         self.update_opacity_label()
 
+    def apply_ghost(self, enabled):
+        """Set ghost / click-through from anywhere (switch, Ctrl+Shift+G or
+        the Numpad 6 toggle) and keep the switch in sync."""
+        enabled = bool(enabled)
+
+        if enabled:
+            self.ghost_switch.select()
+        else:
+            self.ghost_switch.deselect()
+
+        self.window_manager.set_ghost(enabled)
+        self.update_opacity_label()
+
+    def apply_own_window_chrome(self):
+        """Keep this controller window off the taskbar and Alt+Tab, and drop
+        the Windows 11 snap bar. It is pinned on top so it stays reachable
+        without a taskbar button."""
+        try:
+            hwnd = capture_shield.top_level(self.winfo_id())
+            self.withdraw()
+            set_window_chrome(hwnd)
+            set_topmost(hwnd, True)
+            self.deiconify()
+        except OSError:
+            pass
+
     def toggle_shield(self):
         """Hide / unhide this controller window AND the ChatGPT window from
         screen sharing, recording and screenshots. Both stay visible on the
@@ -883,10 +912,12 @@ class AudioController(ctk.CTk):
             color = "#9CA3AF"
 
         self.window_status.configure(text=status + hint, text_color=color)
-        state = "normal" if self.window_manager.active else "disabled"
-        self.window_toggle_button.configure(state=state)
-        self.ghost_switch.configure(state=state)
-        self.opacity_slider.configure(state=state)
+        # Show / Hide needs a live window; opacity and ghost can be set
+        # anytime and are applied the moment ChatGPT gets pinned.
+        self.window_toggle_button.configure(
+            state="normal" if self.window_manager.active else "disabled")
+        self.ghost_switch.configure(state="normal")
+        self.opacity_slider.configure(state="normal")
 
     def destroy(self):
         # Put ChatGPT's window back and release the global hotkeys

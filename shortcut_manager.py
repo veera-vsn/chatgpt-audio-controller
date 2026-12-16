@@ -166,7 +166,7 @@ class ShortcutManager:
 
             if self.type_requested.is_set():
                 self.type_requested.clear()
-                self.panel.focus_for_typing()
+                self.panel.toggle_type_through()
 
         self.root.after(50, self.process_events)
 
