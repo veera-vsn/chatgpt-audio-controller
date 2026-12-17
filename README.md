@@ -1,31 +1,64 @@
 ﻿# ChatGPT Audio Controller
 
-A Windows desktop utility for authorised system audio
-sharing and transcription using the ChatGPT desktop app.
+A Windows desktop utility for authorised system audio sharing,
+transcription, and hands-free control of the ChatGPT desktop app,
+with a window manager that can pin ChatGPT on top and keep it out of
+screen shares.
 
 ## Features
 
 - System audio capture using WASAPI
-- VB-CABLE integration
-- Automatic Windows audio switching
+- VB-CABLE integration and automatic Windows audio switching
 - Original audio settings restoration
 - Real-time audio level monitoring
-- Dynamic audio device discovery (V1.1)
-- Audio device selection through GUI (V1.1)
+- Dynamic audio device discovery and GUI selection (V1.1)
 - Persistent device preferences (V1.1)
 - Numpad shortcuts that act on ChatGPT from any app
+- **No-numpad mode**: Ctrl+Alt+number fallbacks for laptops with no numpad
 - ChatGPT window manager: keep ChatGPT always on top and out of the
   taskbar / Alt+Tab, with a global show / hide hotkey
-- Opacity slider and ghost mode (see-through, click-through ChatGPT)
+- Opacity slider and ghost (click-through) mode
+- **Hide from screen share**: make the controller and ChatGPT invisible
+  in meetings, recordings and screenshots while staying visible on your
+  own monitor (Windows 10 2004+)
+- Auto-hide when a known screen-share / recording app is detected running
+- On-screen mode indicators (Pinned / Click-through / Shield)
+- Panic hotkey that instantly shields and hides everything
 - Mic turns back on automatically after sending
-- Standalone Windows executable
-- No OpenAI API key required
+- Standalone Windows executable - no OpenAI API key required
 
-## Architecture
+## System Requirements
 
-System Audio -> WASAPI Loopback -> VB-CABLE -> ChatGPT
+Please read this before copying the EXE to another laptop.
 
-## Installation
+| Requirement | Details |
+|---|---|
+| **OS** | Windows only. Windows 11, or Windows 10 **version 2004 (build 19041) or newer**. The "hide from screen share" feature uses an API added in Win10 2004; on older Windows it will not work correctly. |
+| **CPU** | Built for **x64 (Intel / AMD)**. On **ARM laptops** (Snapdragon / Copilot+ PCs) the app runs under emulation and the shield's process injection is unlikely to work - treat ARM as unsupported. |
+| **VB-CABLE** | Must be installed separately for the audio features (see below). It cannot be bundled into the EXE because it is a kernel audio driver. |
+| **Permissions** | A personal laptop with normal Windows Defender is fine. **Corporate / managed laptops** with antivirus or EDR may block the EXE or the VB-CABLE driver install, because the shield uses a code-injection technique that security tools watch for. |
+| **SmartScreen** | The EXE is unsigned, so the first run shows "Windows protected your PC" -> click **More info -> Run anyway**. This happens once per machine. |
+
+The core app (window manager, hotkeys, shield, typing) does not need
+VB-CABLE; only the audio-sharing / dictation features do.
+
+## Quick Start (prebuilt EXE, any supported laptop)
+
+1. **Install VB-CABLE** (required for audio features):
+   - Download from https://vb-audio.com/Cable/ and unzip.
+   - **Right-click `VBCABLE_Setup_x64.exe` -> Run as administrator**
+     (use the `_x64` installer on any modern 64-bit Windows; the plain
+     `VBCABLE_Setup.exe` is only for old 32-bit Windows).
+   - Click **Install Driver**, then **reboot** Windows.
+2. **Run `ChatGPT-Controller.exe`.** On the first run, dismiss the
+   SmartScreen prompt (More info -> Run anyway).
+3. Open the **ChatGPT desktop app**.
+4. Pin it with the **Pin ChatGPT on top** switch (or press
+   Ctrl+Shift+Space), and use the shortcuts below.
+
+Python is **not** required to run the prebuilt EXE.
+
+## Installation from Source
 
 ### 1. Clone the repository
 
@@ -34,9 +67,7 @@ git clone https://github.com/veera-vsn/chatgpt-audio-controller.git
 cd chatgpt-audio-controller
 ```
 
-### 2. Install Python
-
-Required when running from source or building the EXE.
+### 2. Install Python (only for running from source or building the EXE)
 
 ```powershell
 winget install --id Python.Python.3.12 --exact
@@ -44,11 +75,8 @@ winget install --id Python.Python.3.12 --exact
 
 ### 3. Install VB-CABLE
 
-Download the virtual audio driver from:
-
-https://vb-audio.com/Cable/
-
-Install the driver and restart Windows if required.
+See the Quick Start step above (download, run `VBCABLE_Setup_x64.exe`
+as administrator, Install Driver, reboot).
 
 ### 4. Install Python dependencies
 
@@ -79,8 +107,6 @@ Device preferences are stored locally at:
 
 %USERPROFILE%\.chatgpt-controller\device_preferences.json
 
-V1.1 is currently undergoing final compatibility testing.
-
 ### V1.0 - Manual Endpoint Configuration
 
 V1.0 uses machine-specific audio endpoint IDs.
@@ -91,22 +117,7 @@ To identify your audio endpoints:
 python -c "from pycaw.pycaw import AudioUtilities; print('\n'.join(str(d.FriendlyName) + ' | ' + str(d.id) for d in AudioUtilities.GetAllDevices()))"
 ```
 
-Open the source file:
-
-```powershell
-notepad controller.py
-```
-
-Update these variables:
-
-- SPEAKER_ID: Physical playback device
-- MIC_ID: Physical microphone
-- CABLE_ID: VB-CABLE Output
-
-V1.0 also uses Realtek-specific device detection.
-Other hardware may require additional changes.
-
-Rebuild the executable after modifying these settings.
+Update SPEAKER_ID, MIC_ID and CABLE_ID in `controller.py`, then rebuild.
 
 ## Running from Source
 
@@ -117,12 +128,10 @@ python controller.py
 ## Building the Windows Executable
 
 ```powershell
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name "ChatGPT-Controller" --collect-all customtkinter --collect-all pyaudiowpatch --collect-all pycaw --collect-all comtypes controller.py
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm ChatGPT-Controller.spec
 ```
 
-Generated executable:
-
-dist/ChatGPT-Controller.exe
+Generated executable: `dist/ChatGPT-Controller.exe`
 
 Python is not required when running the packaged EXE.
 VB-CABLE must still be installed separately.
@@ -133,67 +142,114 @@ VB-CABLE must still be installed separately.
 2. Configure audio devices if using V1.1.
 3. Click Start Audio Sharing.
 4. Open the ChatGPT desktop application.
-5. Manually activate dictation when appropriate.
+5. Pin it and use the shortcuts below.
 6. Click Restore Normal Audio when finished.
+
+## Global Hotkeys
+
+These work from any application:
+
+| Hotkey | Action |
+|---|---|
+| Ctrl + Shift + Space | Show / hide ChatGPT |
+| Ctrl + Shift + G | Ghost (click-through) mode on / off |
+| Ctrl + Shift + H | Hide from screen share on / off (the shield) |
+| Ctrl + Shift + C | Bring the controller window to the front |
+| Ctrl + Shift + X | Panic: shield and hide everything instantly |
+| Ctrl + Shift + F12 | Restore audio and window settings, then exit |
 
 ## Numpad Shortcuts
 
 Turn on "Enable Numpad Shortcuts" in the controller. The keys work from
 any application, and those that type into ChatGPT reach it even when
-another app has focus:
+another app has focus. They work with Num Lock on or off, and are not
+typed into other apps while shortcuts are enabled.
 
 | Key | Action |
 |---|---|
 | Numpad 1 | Start / stop ChatGPT dictation (sends Ctrl+Shift+D to ChatGPT) |
 | Numpad 2 | Capture the screen and copy it to the clipboard |
 | Numpad 3 | Paste the clipboard into ChatGPT |
-| Numpad 0 | Press Enter in ChatGPT |
-| Numpad 4 | Capture the screen and send it to ChatGPT (pastes it, waits for the upload, presses Enter) |
+| Numpad 4 | Capture the screen and send it to ChatGPT (pastes, waits for the upload, presses Enter) |
 | Numpad 5 | Send the text selected in the current app to ChatGPT (pasted, not sent, so you can add a question) |
-| Numpad 6 | Put the cursor in ChatGPT's message box to type (works in ghost mode); click another app to leave |
-
-ChatGPT is focused just long enough to receive the keys, then focus
-returns to the app you were using. Nothing is sent if ChatGPT cannot be
-focused (for example while it is hidden). The keys work with Num Lock on
-or off, and are not typed into other apps while shortcuts are enabled.
+| Numpad 6 | Toggle click-through: turns ghost mode on and drops the cursor into ChatGPT's box so you can type through it; press again to turn it off. The other shortcuts keep working in either state |
+| Numpad 0 | Press Enter in ChatGPT |
 
 With "Mic on after send" on (the default), dictation starts again after
-Numpad 0 or Numpad 4 sends a message, as soon as ChatGPT allows it. If you
-were already dictating, the mic is left alone.
+Numpad 0 or Numpad 4 sends a message, as soon as ChatGPT allows it.
 
-Numpad 5 copies the selection with Ctrl+C (Ctrl+Insert in terminals, where
-Ctrl+C would stop the running command), so it replaces the clipboard.
+Numpad 5 copies the selection with Ctrl+C (Ctrl+Insert in terminals,
+where Ctrl+C would stop the running command).
+
+## No-numpad Mode (laptops without a numpad)
+
+Turn on **"No-numpad mode (Ctrl+Alt+number)"** in the controller
+(remembered between runs). Every numpad action then also works from the
+number row with Ctrl+Alt held:
+
+| Numpad key | No-numpad equivalent |
+|---|---|
+| Numpad 1 | Ctrl+Alt+1 |
+| Numpad 2 | Ctrl+Alt+2 |
+| Numpad 3 | Ctrl+Alt+3 |
+| Numpad 4 | Ctrl+Alt+4 |
+| Numpad 5 | Ctrl+Alt+5 |
+| Numpad 6 | Ctrl+Alt+6 |
+| Numpad 0 | Ctrl+Alt+0 |
+
+The fallbacks fire **only while both Ctrl and Alt are physically held**,
+so a plain number key is never swallowed. The numpad keys keep working
+too, so desktop users can leave this off.
 
 ## ChatGPT Window Manager
 
-Built into the controller (formerly the separate ChatGPTWindowManager app).
 Turn it on or off with the "Pin ChatGPT on top" switch (on by default).
-
 While on, the ChatGPT desktop window:
 
 - stays above other windows
 - is removed from the taskbar and Alt+Tab
 - is found again automatically if ChatGPT is restarted
 
-Global hotkeys (work from any application):
-
-- Ctrl + Shift + Space: show / hide ChatGPT
-- Ctrl + Shift + G: ghost mode on / off
-- Ctrl + Shift + F12: restore audio and window settings, then exit
-
-Opacity slider: makes the pinned ChatGPT see-through (20-100%,
+**Opacity slider**: makes the pinned ChatGPT see-through (20-100%,
 remembered between runs).
 
-Ghost mode: ChatGPT is see-through and mouse clicks pass through it to
-the window underneath (at the slider's opacity, or 60% if the slider is at
-100%). Use Numpad 6 to type into ChatGPT while in ghost mode. Ghost mode
-always starts off.
+**Ghost mode**: ChatGPT is see-through and mouse clicks pass through it
+to the window underneath. Use Numpad 6 (or Ctrl+Shift+G) to toggle it;
+Numpad 6 also drops the cursor into ChatGPT's box so you can type.
 
 Turning the switch off or closing the controller restores ChatGPT's
-original window settings and shows it again if it was hidden. If the
-controller is killed, the next start finds the (possibly hidden) window
-through `%USERPROFILE%\.chatgpt-controller\window_state.json` and
-restores it correctly.
+original window settings. If the controller is killed, the next start
+finds the (possibly hidden) window through
+`%USERPROFILE%\.chatgpt-controller\window_state.json` and restores it.
+
+## Hide from Screen Share (the "shield")
+
+Uses `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`, available on
+**Windows 10 version 2004 and newer**. When the shield is on, the
+controller and the pinned ChatGPT window stay fully visible on your
+physical monitor but are excluded from screen capture: they do not
+appear in screen shares, recordings or screenshots.
+
+- Toggle with the switch in the controller or **Ctrl + Shift + H**.
+- **Auto-hide**: if a known screen-share / recording app (Zoom, Teams,
+  OBS, etc.) is detected running, the shield is raised automatically. It
+  drops again when those apps close, if auto-hide raised it.
+- **Panic (Ctrl + Shift + X)**: instantly shields and hides everything.
+- Mode indicators at the top of the controller show Pinned,
+  Click-through and Shield state at a glance.
+
+**Scope and honest limits.** This excludes the windows from the capture
+stream only. The exclusion is exactly as strong as the Windows API:
+
+- It works only on Windows 10 2004+ and on x64 (not ARM).
+- It hides the windows from what is captured; it does **not** hide the
+  fact that the app is running from other software on the same machine.
+  Any local program can still see the process and can read the
+  capture-exclusion flag via `GetWindowDisplayAffinity`.
+- It is intended for keeping your own assistant private during ordinary
+  screen shares, with the consent and authorisation of everyone
+  involved. Do not use it to defeat exam proctoring, interview
+  monitoring, anti-cheat or employer monitoring software.
 
 ## Privacy and Security
 
@@ -202,53 +258,20 @@ restores it correctly.
 - ChatGPT processes submitted audio under its own privacy policies.
 - No audio recordings are intentionally saved by the controller.
 - Original Windows audio settings are backed up locally.
-- Closing the controller normally stops audio sharing and restores settings.
-
-## Version Roadmap
-
-### V1.0 - Released
-
-- Audio routing
-- Audio controller GUI
-- Automatic device switching
-- Audio settings restoration
-- Manual microphone shortcut
-- Windows EXE
-
-### V1.1 - Final Testing
-
-- Dynamic audio device discovery
-- Audio device selection
-- Persistent device preferences
-- Removal of hardcoded endpoint IDs
-- Improved hardware portability
-
-### V2.0 - Planned
-
-- Standard full-screen screenshot capture
-- MSS integration
-- Native-resolution PNG support
-- Screenshot controls
-- User-initiated sharing with ChatGPT
-- Floating controller interface
-- Combined audio and screenshot functionality
-
-Screenshot features will respect application capture restrictions.
+- Closing the controller normally stops audio sharing and restores
+  settings.
 
 ## Technology Stack
 
-- Python
-- CustomTkinter
-- PyAudioWPatch
-- WASAPI
-- Pycaw
-- COMTypes
+- Python, CustomTkinter
+- PyAudioWPatch, WASAPI, Pycaw, COMTypes
+- psutil (screen-share app detection)
 - VB-CABLE
 - PyInstaller
 
 ## Disclaimer
 
-This is an independent project and is not affiliated
-with or endorsed by OpenAI.
+This is an independent project and is not affiliated with or endorsed
+by OpenAI.
 
 Use responsibly and only in authorised environments.
