@@ -1,4 +1,5 @@
 ﻿
+import audioop
 import customtkinter as ctk
 import pyaudiowpatch as pyaudio
 import threading
@@ -6,7 +7,6 @@ import time
 import json
 import winreg
 from pathlib import Path
-from array import array
 
 from pycaw.pycaw import AudioUtilities
 from pycaw.constants import ERole
@@ -26,9 +26,14 @@ import screenshare_detector
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-RATE = 48000
-CHANNELS = 2
-CHUNK = 1024
+# Frames read per iteration. ~10 ms at 48 kHz: small enough to keep the
+# forwarding latency low, large enough that the WASAPI buffers never starve.
+CHUNK = 480
+
+# If capture ever runs this far ahead of playback (the two endpoints have
+# independent clocks that drift apart over a long call), the stale backlog
+# is dropped so latency stays bounded. 200 ms, so normal audio is untouched.
+MAX_BACKLOG_S = 0.2
 
 ROLES = [
     ERole.eConsole,
@@ -112,8 +117,8 @@ class AudioController(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("ChatGPT Audio Controller")
-        self.geometry("520x760")
+        self.title("ChatGPT Controller")
+        self.geometry("440x600")
         self.resizable(True, True)
         self.configure(fg_color="#111318")
 
@@ -182,15 +187,8 @@ class AudioController(ctk.CTk):
         ctk.CTkLabel(
             self.content,
             text="ChatGPT Controller",
-            font=("Segoe UI", 26, "bold")
-        ).pack(pady=(12, 0))
-
-        ctk.CTkLabel(
-            self.content,
-            text="Audio & Screenshot Controller | V2.0",
-            text_color="#9CA3AF",
-            font=("Segoe UI", 12)
-        ).pack(pady=(0, 6))
+            font=("Segoe UI", 20, "bold")
+        ).pack(pady=(10, 4))
 
         self.status_label = ctk.CTkLabel(
             self.content,
@@ -221,7 +219,7 @@ class AudioController(ctk.CTk):
 
         self.level_label = ctk.CTkLabel(
             frame,
-            text="Live Audio Level: 0%",
+            text="Level 0%",
             text_color="#9CA3AF"
         )
 
@@ -257,7 +255,7 @@ class AudioController(ctk.CTk):
         # scrolling on scaled (125%+) displays.
         self.shortcut_switch = ctk.CTkSwitch(
             self.screenshot_panel,
-            text="Enable Numpad Shortcuts",
+            text="Numpad shortcuts",
             command=self.toggle_shortcuts
         )
         self.shortcut_switch.pack(
@@ -268,7 +266,7 @@ class AudioController(ctk.CTk):
         # No-numpad mode: use Ctrl+Alt+<number> instead of the numpad keys.
         self.no_numpad_switch = ctk.CTkSwitch(
             self.screenshot_panel,
-            text="No-numpad mode (Ctrl+Alt+number)",
+            text="No-numpad mode (Ctrl+Alt)",
             command=self.toggle_no_numpad
         )
         self.no_numpad_switch.pack(
@@ -278,7 +276,7 @@ class AudioController(ctk.CTk):
 
         self.mic_switch = ctk.CTkSwitch(
             self.screenshot_panel,
-            text="Mic on after send (Numpad 0 / 4)",
+            text="Mic on after send",
             command=self.toggle_mic_after_send
         )
         self.mic_switch.pack(
@@ -385,21 +383,14 @@ class AudioController(ctk.CTk):
         # Auto-enable the shield when a screen-sharing app is detected.
         self.auto_hide_switch = ctk.CTkSwitch(
             window_frame,
-            text="Auto-hide on screen share",
+            text="Auto-hide",
             command=self.toggle_auto_hide
         )
         self.auto_hide_switch.grid(
             row=2, column=1, columnspan=2, padx=(8, 15), pady=(6, 2), sticky="e")
 
-        self.window_status.configure(wraplength=440, justify="left")
+        self.window_status.configure(wraplength=400, justify="left")
         self.window_status.grid(row=3, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
-
-        ctk.CTkLabel(
-            self.content,
-            text="Authorised audio sharing only",
-            text_color="#6B7280",
-            font=("Segoe UI", 11)
-        ).pack(pady=5)
 
     # --------------------------------------------------
     # Windows audio configuration
@@ -543,14 +534,20 @@ class AudioController(ctk.CTk):
             name = device["name"].lower()
             if ("cable input" in name and "vb-audio virtual cable" in name
                     and "16ch" not in name
-                    and device["maxOutputChannels"] >= CHANNELS
+                    and device["maxOutputChannels"] >= 1
                     and not device.get("isLoopbackDevice")):
-                targets.append(i)
+                targets.append(device)
         if len(targets) != 1:
             raise RuntimeError("Expected exactly one standard VB-CABLE Input.")
-        if source["maxInputChannels"] < CHANNELS:
-            raise RuntimeError("Selected playback device does not support stereo capture.")
-        return source["index"], targets[0]
+        if source["maxInputChannels"] < 1:
+            raise RuntimeError("Selected playback device cannot be captured.")
+
+        # Return the full device info of both ends so the worker can open each
+        # at its own native WASAPI mix format. Shared-mode WASAPI does not
+        # resample, so opening at a fixed rate would fail on any device whose
+        # mix format is not 48 kHz stereo (e.g. 44.1 kHz headsets); the worker
+        # resamples between the two formats instead.
+        return source, targets[0]
 
     # --------------------------------------------------
     # Start audio sharing
@@ -609,25 +606,44 @@ class AudioController(ctk.CTk):
 
             p = pyaudio.PyAudio()
 
-            source_id, target_id = self.find_devices(p)
+            source_info, target_info = self.find_devices(p)
+
+            # Open each endpoint at its own native WASAPI mix format.
+            in_rate = int(round(source_info["defaultSampleRate"]))
+            in_channels = int(source_info["maxInputChannels"])
+            out_rate = int(round(target_info["defaultSampleRate"]))
+            out_channels = int(target_info["maxOutputChannels"])
+
+            # audioop can only convert between mono and stereo. For any other
+            # channel count, keep it unchanged end to end and let the cable
+            # take it as-is rather than mangling the mix.
+            if in_channels not in (1, 2) or out_channels not in (1, 2):
+                out_channels = in_channels
+
+            resample = in_rate != out_rate or in_channels != out_channels
+            ratecv_state = None
 
             source = p.open(
                 format=pyaudio.paInt16,
-                channels=CHANNELS,
-                rate=RATE,
+                channels=in_channels,
+                rate=in_rate,
                 input=True,
-                input_device_index=source_id,
+                input_device_index=source_info["index"],
                 frames_per_buffer=CHUNK
             )
 
             target = p.open(
                 format=pyaudio.paInt16,
-                channels=CHANNELS,
-                rate=RATE,
+                channels=out_channels,
+                rate=out_rate,
                 output=True,
-                output_device_index=target_id,
+                output_device_index=target_info["index"],
                 frames_per_buffer=CHUNK
             )
+
+            # Backlog (in source frames) past which stale audio is dropped so
+            # latency cannot grow without bound over a long call.
+            max_backlog = max(CHUNK * 2, int(in_rate * MAX_BACKLOG_S))
 
             self.status = "Audio Sharing Active"
 
@@ -636,29 +652,39 @@ class AudioController(ctk.CTk):
                 # WASAPI loopback delivers no data while nothing is playing,
                 # so a blocking read() would hang and Restore/Close would
                 # never finish. Only read once a full chunk is available.
-                if source.get_read_available() < CHUNK:
+                available = source.get_read_available()
+
+                if available < CHUNK:
                     self.level = 0
                     time.sleep(0.005)
                     continue
+
+                # Clock drift between the two endpoints can leave capture
+                # running ahead of playback; discard the stale excess so the
+                # forwarded audio stays close to real time.
+                if available > max_backlog:
+                    source.read(
+                        available - CHUNK, exception_on_overflow=False)
 
                 data = source.read(
                     CHUNK,
                     exception_on_overflow=False
                 )
 
+                # Level meter from the raw capture (audioop.max is C-fast).
+                self.level = min(audioop.max(data, 2) / 32768, 1.0)
+
+                if resample:
+                    if in_rate != out_rate:
+                        data, ratecv_state = audioop.ratecv(
+                            data, 2, in_channels, in_rate, out_rate,
+                            ratecv_state)
+                    if in_channels == 2 and out_channels == 1:
+                        data = audioop.tomono(data, 2, 0.5, 0.5)
+                    elif in_channels == 1 and out_channels == 2:
+                        data = audioop.tostereo(data, 2, 1, 1)
+
                 target.write(data)
-
-                samples = array("h", data)
-
-                peak = max(
-                    map(abs, samples),
-                    default=0
-                )
-
-                self.level = min(
-                    peak / 32768,
-                    1.0
-                )
 
         except Exception as e:
 
@@ -757,7 +783,7 @@ class AudioController(ctk.CTk):
         self.meter.set(self.level)
 
         self.level_label.configure(
-            text=f"Live Audio Level: {int(self.level * 100)}%"
+            text=f"Level {int(self.level * 100)}%"
         )
 
         if self.status == "Audio Sharing Active":
@@ -941,6 +967,13 @@ class AudioController(ctk.CTk):
     def toggle_auto_hide(self):
         self.auto_hide = bool(self.auto_hide_switch.get())
 
+        # If auto-hide is switched off while it was holding the shield up,
+        # drop that auto-raised shield now instead of leaving it stuck on
+        # until the capture app happens to close.
+        if not self.auto_hide and self.shield_auto:
+            self.shield_auto = False
+            self.set_shield_state(False)
+
     def check_screenshare(self):
         """Poll for screen-sharing apps and, if auto-hide is on, raise the
         shield while any is running. The scan is ~2 ms, so it runs on the UI
@@ -1046,12 +1079,10 @@ class AudioController(ctk.CTk):
     def update_window_status(self):
         status = self.hotkey_error or self.window_manager.status
         hint = "" if self.hotkey_error else (
-            "  |  Ctrl+Shift+Space: show/hide  |  Ctrl+Shift+G: ghost"
-            "  |  Ctrl+Shift+H: hide from share  |  Ctrl+Shift+C: front"
-            "  |  Ctrl+Shift+X: panic")
+            "  |  Ctrl+Shift + Space show/hide · H hide · X panic")
 
         if self.window_manager.ghost and status == "ChatGPT pinned on top":
-            status = "Ghost mode: clicks pass through (Numpad 6 / Ctrl+Alt+6 to type)"
+            status = "Ghost: clicks pass through (Numpad 6 to type)"
 
         # A shield error (e.g. 32-bit ChatGPT, old Windows) takes priority.
         shield_error = self.own_shield_error or self.window_manager.shield_error

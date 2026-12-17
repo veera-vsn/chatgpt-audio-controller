@@ -103,12 +103,6 @@ class ScreenshotPanel(ctk.CTkFrame):
         # Set by the controller's "Mic on after send" switch.
         self.mic_after_send = True
 
-        ctk.CTkLabel(
-            self,
-            text="Screenshot Controls",
-            font=("Segoe UI", 16, "bold")
-        ).pack(pady=(6, 2))
-
         self.capture_button = ctk.CTkButton(
             self,
             text="Capture + Copy",
@@ -484,14 +478,59 @@ class ScreenshotPanel(ctk.CTkFrame):
         self.paste_clipboard("Selected text pasted into ChatGPT")
 
     def toggle_dictation(self):
-        # The user takes over the mic: don't toggle it again later.
+        """Numpad 1. Press once to turn the mic on (start ChatGPT
+        dictation). Press again to turn it off AND send: it stops
+        dictation and, once the transcribed text is in the box, presses
+        Enter for you - so you don't need a separate Numpad 0.
+        """
+        # The user is driving the mic by hand: cancel any pending auto
+        # mic wait, and any capture/dictation send still waiting to fire.
         self._stop_mic_wait()
 
+        if self._cancel_send_wait:
+            self._cancel_send_wait()
+            self._cancel_send_wait = None
+            self._send_pending = False
+
+        decision = {"was_on": None}
+
+        def keys():
+            # ChatGPT is focused here, so the Dictate button state is
+            # up to date: present (not None) means dictation is off.
+            decision["was_on"] = (
+                dictate_button_state(user32.GetForegroundWindow()) is None)
+            self._tap_dictation()
+
         # A ChatGPT-wide shortcut: works even without the message box.
-        self.send_to_chatgpt(
-            self._tap_dictation, "Dictation toggled in ChatGPT",
-            needs_box=False
-        )
+        if not self.send_to_chatgpt(
+                keys, "Dictation toggled in ChatGPT", needs_box=False):
+            return
+
+        if not decision["was_on"]:
+            # Dictation was off: we just started it. Mic on, nothing to send.
+            self.set_status("Mic on")
+            return
+
+        # Dictation was on: we just stopped it. Send the dictated text as
+        # soon as ChatGPT shows something to send (the Send button enables).
+        self.set_status("Mic off, sending...")
+        self._send_pending = True
+
+        def finished(silent=False, done=False):
+            self._send_pending = False
+            self._cancel_send_wait = None
+
+            if done:
+                self._after_send()
+            elif not silent:
+                self.set_status("Press Numpad 0 to send", "#F59E0B")
+
+        self._cancel_send_wait = self._when_enabled(
+            "dictation+send", send_button_state,
+            lambda: self._enter_then_mic(),
+            "Sent to ChatGPT",
+            SEND_TIMEOUT_S, finished,
+            none_ok_after=SEND_BUTTON_GRACE_S)
 
     # --------------------------------------------------
     # Numpad 6: toggle click-through (type-through) on ChatGPT

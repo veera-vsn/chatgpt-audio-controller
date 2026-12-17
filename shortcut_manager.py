@@ -3,8 +3,6 @@ from threading import Event
 
 from pynput import keyboard
 
-from screenshot_panel import log
-
 # Set to True to print every key the hook sees (vk code + flags) to the console.
 DEBUG = False
 
@@ -39,10 +37,6 @@ DICTATION_KEYS = {
     (0x61, False),  # VK_NUMPAD1  (Num Lock ON)
     (0x23, True),   # VK_END from numpad 1 (Num Lock OFF)
 }
-CAPTURE_KEYS = {
-    (0x62, False),  # VK_NUMPAD2  (Num Lock ON)
-    (0x28, True),   # VK_DOWN from numpad 2 (Num Lock OFF)
-}
 PASTE_KEYS = {
     (0x63, False),  # VK_NUMPAD3  (Num Lock ON)
     (0x22, True),   # VK_NEXT from numpad 3 (Num Lock OFF)
@@ -69,7 +63,6 @@ TYPE_KEYS = {
 #   number-row VK -> action name
 FALLBACK_KEYS = {
     0x31: "dictation",     # Ctrl+Alt+1
-    0x32: "capture",       # Ctrl+Alt+2
     0x33: "paste",         # Ctrl+Alt+3
     0x34: "capture_send",  # Ctrl+Alt+4
     0x35: "selection",     # Ctrl+Alt+5
@@ -92,7 +85,6 @@ class ShortcutManager:
         self.panel = screenshot_panel
         self.enabled = False
         self.listener = None
-        self.capture_requested = Event()
         self.paste_requested = Event()
         self.enter_requested = Event()
         self.dictation_requested = Event()
@@ -105,7 +97,6 @@ class ShortcutManager:
         # action name -> event, for the Ctrl+Alt fallback lookup
         self._events = {
             "dictation": self.dictation_requested,
-            "capture": self.capture_requested,
             "paste": self.paste_requested,
             "enter": self.enter_requested,
             "capture_send": self.capture_send_requested,
@@ -115,7 +106,6 @@ class ShortcutManager:
         # numpad bindings -> event
         self._numpad_map = (
             (DICTATION_KEYS, self.dictation_requested),
-            (CAPTURE_KEYS, self.capture_requested),
             (PASTE_KEYS, self.paste_requested),
             (ENTER_KEYS, self.enter_requested),
             (CAPTURE_SEND_KEYS, self.capture_send_requested),
@@ -192,11 +182,6 @@ class ShortcutManager:
                 self.dictation_requested.clear()
                 self.panel.toggle_dictation()
 
-            if self.capture_requested.is_set():
-                self.capture_requested.clear()
-                self.panel.capture_and_copy()
-                log(f"'capture'  status={self.panel.status.cget('text')!r}")
-
             if self.paste_requested.is_set():
                 self.paste_requested.clear()
                 self.panel.paste_clipboard()
@@ -221,7 +206,6 @@ class ShortcutManager:
 
     def disable(self):
         self.enabled = False
-        self.capture_requested.clear()
         self.paste_requested.clear()
         self.enter_requested.clear()
         self.dictation_requested.clear()

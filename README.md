@@ -160,15 +160,14 @@ These work from any application:
 
 ## Numpad Shortcuts
 
-Turn on "Enable Numpad Shortcuts" in the controller. The keys work from
+Turn on "Numpad shortcuts" in the controller. The keys work from
 any application, and those that type into ChatGPT reach it even when
 another app has focus. They work with Num Lock on or off, and are not
 typed into other apps while shortcuts are enabled.
 
 | Key | Action |
 |---|---|
-| Numpad 1 | Start / stop ChatGPT dictation (sends Ctrl+Shift+D to ChatGPT) |
-| Numpad 2 | Capture the screen and copy it to the clipboard |
+| Numpad 1 | Mic on / off + send. First press starts ChatGPT dictation (mic on); press again to stop the mic and automatically send the dictated text (no separate Numpad 0 needed) |
 | Numpad 3 | Paste the clipboard into ChatGPT |
 | Numpad 4 | Capture the screen and send it to ChatGPT (pastes, waits for the upload, presses Enter) |
 | Numpad 5 | Send the text selected in the current app to ChatGPT (pasted, not sent, so you can add a question) |
@@ -176,21 +175,25 @@ typed into other apps while shortcuts are enabled.
 | Numpad 0 | Press Enter in ChatGPT |
 
 With "Mic on after send" on (the default), dictation starts again after
-Numpad 0 or Numpad 4 sends a message, as soon as ChatGPT allows it.
+a message is sent (Numpad 1, Numpad 0 or Numpad 4), as soon as ChatGPT
+allows it - so you can keep talking hands-free.
 
 Numpad 5 copies the selection with Ctrl+C (Ctrl+Insert in terminals,
 where Ctrl+C would stop the running command).
 
+To capture the screen to the clipboard without sending it, use the
+**Capture + Copy** button in the controller (then Numpad 3 to paste it
+into ChatGPT, or Numpad 4 to capture and send in one step).
+
 ## No-numpad Mode (laptops without a numpad)
 
-Turn on **"No-numpad mode (Ctrl+Alt+number)"** in the controller
+Turn on **"No-numpad mode (Ctrl+Alt)"** in the controller
 (remembered between runs). Every numpad action then also works from the
 number row with Ctrl+Alt held:
 
 | Numpad key | No-numpad equivalent |
 |---|---|
 | Numpad 1 | Ctrl+Alt+1 |
-| Numpad 2 | Ctrl+Alt+2 |
 | Numpad 3 | Ctrl+Alt+3 |
 | Numpad 4 | Ctrl+Alt+4 |
 | Numpad 5 | Ctrl+Alt+5 |
