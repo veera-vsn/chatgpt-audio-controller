@@ -6,22 +6,12 @@ from pathlib import Path
 import customtkinter as ctk
 from pynput.keyboard import Controller, Key
 
+import capture_shield
 from screenshot_engine import capture_screenshot, copy_to_clipboard
 from window_manager import (
     dictate_button_state, focus_message_box, force_foreground, reactivate,
     send_button_state, user32, window_pid, _process_exe
 )
-
-CF_UNICODETEXT = 13
-
-# Terminals treat Ctrl+C as "stop the running command" when nothing is
-# selected, so Ctrl+Insert (copy only) is used there instead.
-TERMINAL_CLASSES = {
-    "ConsoleWindowClass",              # classic console
-    "CASCADIA_HOSTING_WINDOW_CLASS",   # Windows Terminal
-    "mintty",                          # Git Bash
-    "VirtualConsoleClass",             # ConEmu
-}
 
 # Capture + send: after pasting, wait for ChatGPT's send button to become
 # enabled (the screenshot has finished uploading) before pressing Enter.
@@ -44,8 +34,22 @@ FOCUSED_CHECK_SETTLE_S = 0.2
 MIC_FIRST_TRY_S = 0.3
 MIC_TIMEOUT_S = 30
 
-# How long to wait for the source app to put the selection on the clipboard.
-COPY_TIMEOUT_S = 0.6
+# After stopping dictation to paste, how long to let ChatGPT leave voice mode
+# before the paste, so the image / text actually goes into the message box.
+DICTATION_STOP_SETTLE_S = 0.35
+
+# Stopping dictation is not instant: ChatGPT finishes the transcription and
+# only then returns the message box to a normal state that accepts an image
+# paste. Poll (ChatGPT focused, so UI Automation is current) until its Dictate
+# button comes back - proof it has left voice mode - before pasting, so the
+# first screenshot is not dropped into a box still exiting dictation.
+DICTATION_OFF_TIMEOUT_S = 2.0
+DICTATION_OFF_POLL_S = 0.1
+
+# Per-window cap on excluding a window from a screenshot: short, so a busy
+# ChatGPT cannot freeze the UI while a capture is set up (normal case is
+# milliseconds).
+CAPTURE_SHIELD_TIMEOUT_MS = 700
 
 # Each numpad shortcut writes one line here, to diagnose cases where a key
 # does not reach ChatGPT. Kept small: restarted once it passes 200 KB.
@@ -89,7 +93,7 @@ class ScreenshotPanel(ctk.CTkFrame):
         super().__init__(master)
         self.kb = Controller()  # Keyboard controller for simulating keys
         self.find_chatgpt = find_chatgpt
-        # Numpad 6 toggles click-through: these let the panel drive the
+        # Numpad 3 toggles click-through: these let the panel drive the
         # controller's ghost state and read it back. Defaults keep the panel
         # usable on its own (no-op toggle).
         self.apply_ghost = apply_ghost or (lambda enabled: None)
@@ -99,7 +103,7 @@ class ScreenshotPanel(ctk.CTkFrame):
         self._cancel_mic_wait = None
         self._mic_started = False
         self._mic_wanted = False
-        # Start dictation again after Numpad 0 / Numpad 4 send a message.
+        # Start dictation again after Numpad 0 / Numpad 2 send a message.
         # Set by the controller's "Mic on after send" switch.
         self.mic_after_send = True
 
@@ -124,7 +128,7 @@ class ScreenshotPanel(ctk.CTkFrame):
 
     def capture_and_copy(self):
         try:
-            image = capture_screenshot()
+            image = self._capture_excluding_overlays()
             copy_to_clipboard(image)
             self.set_status("Screenshot copied", "#22C55E")
             return True
@@ -132,6 +136,62 @@ class ScreenshotPanel(ctk.CTkFrame):
         except Exception as e:
             self.set_status(str(e), "#EF4444")
             return False
+
+    def _capture_excluding_overlays(self):
+        """Grab the screen with the app's own floating windows left out, so
+        a screenshot sent to ChatGPT shows what is *behind* them.
+
+        The pinned ChatGPT window and this controller sit on top of
+        everything, so they would otherwise cover the content you want to
+        capture. We briefly exclude each from capture (the same flag the
+        shield uses - it changes only what capture sees, not the monitor,
+        so there is no on-screen flicker), grab, then restore any we
+        changed. A window the user has already shielded is left as it is.
+        """
+        changed = []
+
+        # This controller window (same process: instant, no injection). Only
+        # worth excluding when it is actually on screen - skip it while the
+        # controller is minimized (winfo_viewable() == 0), so we never touch a
+        # withdrawn window.
+        own = None
+        if self.winfo_viewable():
+            try:
+                own = capture_shield.top_level(self.winfo_id())
+            except Exception:
+                own = None
+
+        for hwnd in (self.find_chatgpt(), own):
+            if not hwnd:
+                continue
+            try:
+                if not capture_shield.is_hidden(hwnd):
+                    # Only the top-level window (children=False): excluding
+                    # every child of an Electron app would mean one cross-
+                    # process injection per child, freezing the UI for
+                    # seconds on each screenshot. The short timeout stops a
+                    # busy target from blocking the grab.
+                    capture_shield.set_hidden(
+                        hwnd, True, children=False,
+                        timeout_ms=CAPTURE_SHIELD_TIMEOUT_MS)
+                    changed.append(hwnd)
+            except OSError:
+                pass  # e.g. 32-bit target: fall back to a normal capture
+
+        if changed:
+            # Let the DWM drop the excluded windows from the next frame.
+            time.sleep(0.06)
+
+        try:
+            return capture_screenshot()
+        finally:
+            for hwnd in changed:
+                try:
+                    capture_shield.set_hidden(
+                        hwnd, False, children=False,
+                        timeout_ms=CAPTURE_SHIELD_TIMEOUT_MS)
+                except OSError:
+                    pass
 
     def capture(self):
         self.capture_and_copy()
@@ -224,6 +284,15 @@ class ScreenshotPanel(ctk.CTkFrame):
 
     def paste_clipboard(self, done_message="Pasted into ChatGPT"):
         def keys():
+            # ChatGPT won't accept a paste / image upload while dictation is
+            # recording, so turn the mic off first if it is on. A hidden
+            # Dictate button (state None) means dictation is running; ChatGPT
+            # is focused here, so the read is reliable. We never tap when it
+            # is already off, which would switch the mic ON by mistake.
+            if dictate_button_state(user32.GetForegroundWindow()) is None:
+                self._tap_dictation()
+                time.sleep(DICTATION_STOP_SETTLE_S)
+
             with self.kb.pressed(Key.ctrl):
                 self.kb.tap('v')
 
@@ -313,22 +382,62 @@ class ScreenshotPanel(ctk.CTkFrame):
         return cancel
 
     # --------------------------------------------------
-    # Numpad 4: capture the screen and send it to ChatGPT
+    # Numpad 2: capture the screen and send it to ChatGPT
     # --------------------------------------------------
 
+    def _ensure_dictation_off(self):
+        """Turn ChatGPT dictation off first - before anything else - and wait
+        until ChatGPT confirms it has left voice mode before returning, so the
+        screenshot paste that follows is not dropped into a message box still
+        finishing dictation (which made the first Numpad 2 do nothing and
+        needed a second press). A no-op if it is already off; it never taps
+        when off, which would switch the mic on."""
+        def keys():
+            hwnd = user32.GetForegroundWindow()
+
+            if dictate_button_state(hwnd) is not None:
+                return  # already off (Dictate button is showing)
+
+            self._tap_dictation()
+
+            # Poll until the Dictate button comes back - proof dictation has
+            # fully stopped and the box is ready for an image paste. ChatGPT
+            # is focused here, so UI Automation is up to date.
+            deadline = time.monotonic() + DICTATION_OFF_TIMEOUT_S
+            while time.monotonic() < deadline:
+                time.sleep(DICTATION_OFF_POLL_S)
+                if dictate_button_state(hwnd) is not None:
+                    break
+
+            time.sleep(DICTATION_STOP_SETTLE_S)
+
+        # Dictation is a ChatGPT-wide shortcut: it needs no message box.
+        self.send_to_chatgpt(keys, "Mic off", needs_box=False)
+
     def capture_and_send(self):
+        """Numpad 2: turn the mic off first, then capture the screen, paste it
+        into ChatGPT and send it; the mic is turned back on after sending (via
+        _enter_then_mic, when 'Mic on after send' is on)."""
         if self._send_pending:
             self.set_status("Still sending the last screenshot", "#F59E0B")
             return
 
+        # Mic off first, before the capture and everything else.
+        self._stop_mic_wait()
+        self._ensure_dictation_off()
+
         if not self.capture_and_copy():
             return
-
-        self._stop_mic_wait()
 
         if not self.paste_clipboard("Screenshot pasted, uploading..."):
             return
 
+        self._send_after_paste("capture+send", "Screenshot sent to ChatGPT")
+
+    def _send_after_paste(self, name, done_message):
+        """The clipboard is already pasted into ChatGPT; wait for the upload
+        to finish (the send button stays disabled until it has), press Enter,
+        then restart the mic."""
         self._send_pending = True
 
         def finished(silent=False, done=False):
@@ -343,9 +452,9 @@ class ScreenshotPanel(ctk.CTkFrame):
 
         # The send button is disabled until the screenshot has uploaded.
         self._cancel_send_wait = self._when_enabled(
-            "capture+send", send_button_state,
+            name, send_button_state,
             lambda: self._enter_then_mic(),
-            "Screenshot sent to ChatGPT",
+            done_message,
             SEND_TIMEOUT_S, finished,
             none_ok_after=SEND_BUTTON_GRACE_S)
 
@@ -427,56 +536,6 @@ class ScreenshotPanel(ctk.CTkFrame):
         with self.kb.pressed(Key.ctrl), self.kb.pressed(Key.shift):
             self.kb.tap('d')
 
-    # --------------------------------------------------
-    # Numpad 5: send the selected text to ChatGPT
-    # --------------------------------------------------
-
-    def send_selection(self):
-        source = user32.GetForegroundWindow()
-        chatgpt = self.find_chatgpt()
-
-        if not chatgpt:
-            log("'selection'  RESULT=chatgpt not found")
-            self.set_status(
-                "ChatGPT not open or hidden (Ctrl+Shift+Space)", "#EF4444")
-            return
-
-        if not source or source == chatgpt:
-            self.set_status("Select text in another app first", "#F59E0B")
-            return
-
-        buffer = ctypes.create_unicode_buffer(256)
-        ctypes.windll.user32.GetClassNameW(
-            ctypes.c_void_p(source), buffer, 256)
-        terminal = buffer.value in TERMINAL_CLASSES
-
-        clipboard = ctypes.windll.user32
-        before = clipboard.GetClipboardSequenceNumber()
-
-        with self.kb.pressed(Key.ctrl):
-            self.kb.tap(Key.insert if terminal else 'c')
-
-        deadline = time.monotonic() + COPY_TIMEOUT_S
-
-        while (clipboard.GetClipboardSequenceNumber() == before
-               and time.monotonic() < deadline):
-            time.sleep(0.02)
-
-        copied = clipboard.GetClipboardSequenceNumber() != before
-        is_text = bool(clipboard.IsClipboardFormatAvailable(CF_UNICODETEXT))
-        log(f"'selection'  source={describe(source)}  "
-            f"copied={copied}  text={is_text}")
-
-        if not copied:
-            self.set_status("No text selected", "#F59E0B")
-            return
-
-        if not is_text:
-            self.set_status("The selection is not text", "#F59E0B")
-            return
-
-        self.paste_clipboard("Selected text pasted into ChatGPT")
-
     def toggle_dictation(self):
         """Numpad 1. Press once to turn the mic on (start ChatGPT
         dictation). Press again to turn it off AND send: it stops
@@ -533,11 +592,11 @@ class ScreenshotPanel(ctk.CTkFrame):
             none_ok_after=SEND_BUTTON_GRACE_S)
 
     # --------------------------------------------------
-    # Numpad 6: toggle click-through (type-through) on ChatGPT
+    # Numpad 3: toggle click-through (type-through) on ChatGPT
     # --------------------------------------------------
 
     def toggle_type_through(self):
-        """Numpad 6 toggle. First press turns ON click-through (ghost) and
+        """Numpad 3 toggle. First press turns ON click-through (ghost) and
         drops the keyboard cursor into ChatGPT's message box, so you can type
         straight through to the app underneath. Press again to turn it OFF
         (clicks hit ChatGPT normally again). The other numpad shortcuts keep
@@ -560,7 +619,7 @@ class ScreenshotPanel(ctk.CTkFrame):
         focused = self._focus_message_box(hwnd)
 
         if focused:
-            self.set_status("Click-through ON - type here (Numpad 6 to undo)")
+            self.set_status("Click-through ON - type here (Numpad 3 to undo)")
         else:
             self.set_status(
                 "Click-through ON (couldn't focus the box)", "#F59E0B")

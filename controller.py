@@ -17,7 +17,7 @@ from audio_devices import get_audio_devices, get_default_device
 from window_manager import (
     WindowManager, GlobalHotkeys, MIN_OPACITY, set_window_chrome, set_topmost,
     MOD_CONTROL, MOD_SHIFT, MOD_NOREPEAT,
-    VK_SPACE, VK_C, VK_G, VK_H, VK_X, VK_F12
+    VK_SPACE, VK_C, VK_G, VK_H, VK_M, VK_X, VK_F12
 )
 import capture_shield
 import screenshare_detector
@@ -80,6 +80,7 @@ HOTKEY_GHOST = 3            # Ctrl+Shift+G: ghost mode on / off
 HOTKEY_SHIELD = 4          # Ctrl+Shift+H: hide from screen share on / off
 HOTKEY_FRONT = 5           # Ctrl+Shift+C: bring the controller to the front
 HOTKEY_PANIC = 6           # Ctrl+Shift+X: panic - shield + hide everything
+HOTKEY_MINIMIZE = 7        # Ctrl+Shift+M: minimize / restore the controller
 HOTKEY_MODIFIERS = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
 WINDOW_REFRESH_MS = 2000
 SCREENSHARE_CHECK_MS = 2500
@@ -132,6 +133,7 @@ class AudioController(ctk.CTk):
         self.own_shield_error = None
         self.shield_auto = False   # shield was turned on by auto-hide, not by hand
         self.panicked = False      # panic key has hidden everything
+        self.minimized = False     # minimize button / Ctrl+Shift+M has hidden it
 
         self.window_manager = WindowManager()
         self.hotkeys = GlobalHotkeys({
@@ -141,6 +143,7 @@ class AudioController(ctk.CTk):
             HOTKEY_SHIELD: (HOTKEY_MODIFIERS, VK_H),
             HOTKEY_FRONT: (HOTKEY_MODIFIERS, VK_C),
             HOTKEY_PANIC: (HOTKEY_MODIFIERS, VK_X),
+            HOTKEY_MINIMIZE: (HOTKEY_MODIFIERS, VK_M),
         })
         self.hotkey_error = None
 
@@ -177,6 +180,18 @@ class AudioController(ctk.CTk):
     # --------------------------------------------------
 
     def build_ui(self):
+        # The controller is a tool window (off the taskbar / Alt+Tab), so
+        # Windows gives it no minimize button. Provide our own; it is
+        # restored with Ctrl+Shift+C.
+        header = ctk.CTkFrame(self, fg_color="transparent", height=26)
+        header.pack(fill="x", side="top")
+        ctk.CTkButton(
+            header, text="\u2013", width=30, height=22,
+            fg_color="#2A2E37", hover_color="#374151",
+            font=("Segoe UI", 15, "bold"),
+            command=self.minimize_controller
+        ).pack(side="right", padx=6, pady=(4, 0))
+
         self.content = ctk.CTkScrollableFrame(
             self,
             fg_color="transparent"
@@ -757,6 +772,12 @@ class AudioController(ctk.CTk):
 
     def update_ui(self):
 
+        # Safety net: if the controller is meant to be minimized but something
+        # mapped it back on screen, hide it again. Keeps "minimized" sticky
+        # while shortcuts switch focus around.
+        if self.minimized and not self.panicked and self.winfo_viewable():
+            self.withdraw()
+
         active = (
             self.worker is not None
             and self.worker.is_alive()
@@ -905,7 +926,7 @@ class AudioController(ctk.CTk):
 
     def apply_ghost(self, enabled):
         """Set ghost / click-through from anywhere (switch, Ctrl+Shift+G or
-        the Numpad 6 toggle) and keep the switch in sync."""
+        the Numpad 3 toggle) and keep the switch in sync."""
         enabled = bool(enabled)
 
         if enabled:
@@ -1004,16 +1025,44 @@ class AudioController(ctk.CTk):
             self.shield_auto = False
             self.set_shield_state(False)
 
-    def bring_to_front(self):
-        """Ctrl+Shift+C: make sure the controller is visible and on top."""
+    def _show_window(self):
+        """Bring the controller back on screen and force an immediate redraw.
+        deiconify() alone can leave a withdrawn CustomTkinter window painted
+        white until the next resize, so we pump the geometry/redraw queue."""
+        self.minimized = False
         try:
             self.deiconify()
-            self.panicked = False
+            self.update_idletasks()   # realise the map before we lift / draw
             self.lift()
             set_topmost(capture_shield.top_level(self.winfo_id()), True)
             self.focus_force()
+            self.update_idletasks()   # paint now, so it is never a blank frame
         except Exception:
             pass
+
+    def minimize_controller(self):
+        """The window's minimize button: toggle, so the same control (and the
+        same Ctrl+Shift+M shortcut) both hides and restores."""
+        self.toggle_minimize()
+
+    def toggle_minimize(self):
+        """Ctrl+Shift+M (and the minimize button): hide the controller if it
+        is showing, restore it if it is hidden.
+
+        It lives off the taskbar, so it hides by withdrawing fully rather
+        than iconifying - a minimized topmost tool window pops back as soon
+        as focus changes (e.g. when a shortcut switches to ChatGPT), whereas
+        a withdrawn window stays hidden while every shortcut keeps working."""
+        if self.minimized:
+            self._show_window()
+        else:
+            self.minimized = True
+            self.withdraw()
+
+    def bring_to_front(self):
+        """Ctrl+Shift+C: make sure the controller is visible and on top."""
+        self.panicked = False
+        self._show_window()
 
     def toggle_panic(self):
         """Ctrl+Shift+X: instantly shield everything and hide it from view;
@@ -1024,13 +1073,9 @@ class AudioController(ctk.CTk):
             self.withdraw()                      # hide the controller
             self.panicked = True
         else:
-            self.deiconify()
             self.window_manager.set_visible(True)
-            try:
-                set_topmost(capture_shield.top_level(self.winfo_id()), True)
-            except OSError:
-                pass
             self.panicked = False
+            self._show_window()                  # also clears self.minimized
 
     def toggle_mic_after_send(self, save=True):
         self.screenshot_panel.mic_after_send = bool(self.mic_switch.get())
@@ -1056,6 +1101,8 @@ class AudioController(ctk.CTk):
                 self.bring_to_front()
             elif hotkey_id == HOTKEY_PANIC:
                 self.toggle_panic()
+            elif hotkey_id == HOTKEY_MINIMIZE:
+                self.toggle_minimize()
 
     def _make_chip(self, text):
         chip = ctk.CTkLabel(
@@ -1079,10 +1126,11 @@ class AudioController(ctk.CTk):
     def update_window_status(self):
         status = self.hotkey_error or self.window_manager.status
         hint = "" if self.hotkey_error else (
-            "  |  Ctrl+Shift + Space show/hide · H hide · X panic")
+            "  |  Ctrl+Shift + Space ChatGPT · M minimize · C restore · "
+            "H hide · X panic")
 
         if self.window_manager.ghost and status == "ChatGPT pinned on top":
-            status = "Ghost: clicks pass through (Numpad 6 to type)"
+            status = "Ghost: clicks pass through (Numpad 3 to type)"
 
         # A shield error (e.g. 32-bit ChatGPT, old Windows) takes priority.
         shield_error = self.own_shield_error or self.window_manager.shield_error

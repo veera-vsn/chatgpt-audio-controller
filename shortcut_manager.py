@@ -37,7 +37,11 @@ DICTATION_KEYS = {
     (0x61, False),  # VK_NUMPAD1  (Num Lock ON)
     (0x23, True),   # VK_END from numpad 1 (Num Lock OFF)
 }
-PASTE_KEYS = {
+CAPTURE_SEND_KEYS = {
+    (0x62, False),  # VK_NUMPAD2  (Num Lock ON)
+    (0x28, True),   # VK_DOWN from numpad 2 (Num Lock OFF)
+}
+TYPE_KEYS = {
     (0x63, False),  # VK_NUMPAD3  (Num Lock ON)
     (0x22, True),   # VK_NEXT from numpad 3 (Num Lock OFF)
 }
@@ -45,28 +49,14 @@ ENTER_KEYS = {
     (0x60, False),  # VK_NUMPAD0  (Num Lock ON)
     (0x2D, True),   # VK_INSERT from numpad 0 (Num Lock OFF)
 }
-CAPTURE_SEND_KEYS = {
-    (0x64, False),  # VK_NUMPAD4  (Num Lock ON)
-    (0x25, True),   # VK_LEFT from numpad 4 (Num Lock OFF)
-}
-SELECTION_KEYS = {
-    (0x65, False),  # VK_NUMPAD5  (Num Lock ON)
-    (0x0C, False),  # VK_CLEAR from numpad 5 (Num Lock OFF, numpad only)
-}
-TYPE_KEYS = {
-    (0x66, False),  # VK_NUMPAD6  (Num Lock ON)
-    (0x27, True),   # VK_RIGHT from numpad 6 (Num Lock OFF)
-}
 # No-numpad fallback: Ctrl+Alt+<number-row digit> maps to the same actions,
 # for laptops without a numpad. Active only when "No-numpad mode" is on, and
 # only while both Ctrl and Alt are held, so it never eats a normal digit.
 #   number-row VK -> action name
 FALLBACK_KEYS = {
     0x31: "dictation",     # Ctrl+Alt+1
-    0x33: "paste",         # Ctrl+Alt+3
-    0x34: "capture_send",  # Ctrl+Alt+4
-    0x35: "selection",     # Ctrl+Alt+5
-    0x36: "type",          # Ctrl+Alt+6
+    0x32: "capture_send",  # Ctrl+Alt+2
+    0x33: "type",          # Ctrl+Alt+3
     0x30: "enter",         # Ctrl+Alt+0
 }
 
@@ -85,11 +75,9 @@ class ShortcutManager:
         self.panel = screenshot_panel
         self.enabled = False
         self.listener = None
-        self.paste_requested = Event()
         self.enter_requested = Event()
         self.dictation_requested = Event()
         self.capture_send_requested = Event()
-        self.selection_requested = Event()
         self.type_requested = Event()
         self._held = set()  # ignore auto-repeat while a key is held down
         self.no_numpad = False  # also accept Ctrl+Alt+<digit> fallbacks
@@ -97,19 +85,15 @@ class ShortcutManager:
         # action name -> event, for the Ctrl+Alt fallback lookup
         self._events = {
             "dictation": self.dictation_requested,
-            "paste": self.paste_requested,
             "enter": self.enter_requested,
             "capture_send": self.capture_send_requested,
-            "selection": self.selection_requested,
             "type": self.type_requested,
         }
         # numpad bindings -> event
         self._numpad_map = (
             (DICTATION_KEYS, self.dictation_requested),
-            (PASTE_KEYS, self.paste_requested),
             (ENTER_KEYS, self.enter_requested),
             (CAPTURE_SEND_KEYS, self.capture_send_requested),
-            (SELECTION_KEYS, self.selection_requested),
             (TYPE_KEYS, self.type_requested),
         )
 
@@ -182,10 +166,6 @@ class ShortcutManager:
                 self.dictation_requested.clear()
                 self.panel.toggle_dictation()
 
-            if self.paste_requested.is_set():
-                self.paste_requested.clear()
-                self.panel.paste_clipboard()
-
             if self.enter_requested.is_set():
                 self.enter_requested.clear()
                 self.panel.press_enter()
@@ -193,10 +173,6 @@ class ShortcutManager:
             if self.capture_send_requested.is_set():
                 self.capture_send_requested.clear()
                 self.panel.capture_and_send()
-
-            if self.selection_requested.is_set():
-                self.selection_requested.clear()
-                self.panel.send_selection()
 
             if self.type_requested.is_set():
                 self.type_requested.clear()
@@ -206,11 +182,9 @@ class ShortcutManager:
 
     def disable(self):
         self.enabled = False
-        self.paste_requested.clear()
         self.enter_requested.clear()
         self.dictation_requested.clear()
         self.capture_send_requested.clear()
-        self.selection_requested.clear()
         self.type_requested.clear()
         self._held.clear()
 

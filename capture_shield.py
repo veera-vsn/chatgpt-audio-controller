@@ -135,7 +135,7 @@ def child_windows(hwnd):
     return found
 
 
-def _apply_one(hwnd, hidden):
+def _apply_one(hwnd, hidden, timeout_ms=REMOTE_TIMEOUT_MS):
     """Excludes a single window from (or returns it to) screen capture.
     A no-op if it is already in that state. Raises OSError on failure."""
     if not hwnd or not user32.IsWindow(hwnd):
@@ -150,25 +150,38 @@ def _apply_one(hwnd, hidden):
         if not user32.SetWindowDisplayAffinity(hwnd, affinity):
             raise ctypes.WinError(ctypes.get_last_error())
     else:
-        _set_remote(hwnd, affinity)
+        _set_remote(hwnd, affinity, timeout_ms)
 
     if is_hidden(hwnd) != bool(hidden):
         raise OSError("Windows did not apply the change")
 
 
-def set_hidden(hwnd, hidden):
-    """Excludes a window AND all its child windows from (or returns them to)
-    screen capture. Covering the children stops an Electron app's render
-    surface from flashing into a capture during a hide / show.
+def set_hidden(hwnd, hidden, children=True, timeout_ms=REMOTE_TIMEOUT_MS):
+    """Excludes a window from (or returns it to) screen capture.
+
+    With children=True (the shield default) it also covers every child
+    window, so an Electron app's render surface cannot flash into a capture
+    during a slow hide / show. For another process that means one cross-
+    process injection per child window, which is far too slow to do on every
+    screenshot - so the screenshot path passes children=False to exclude
+    only the top-level window (one injection), which is enough to keep the
+    window out of a single grab.
+
+    timeout_ms bounds how long each cross-process injection may block the
+    caller; the screenshot path lowers it so a busy target cannot freeze
+    the UI.
 
     Raises OSError if the top-level window fails. A child that cannot be
     set (e.g. it just vanished) is skipped rather than aborting the rest.
     """
-    _apply_one(hwnd, hidden)
+    _apply_one(hwnd, hidden, timeout_ms)
+
+    if not children:
+        return
 
     for child in child_windows(hwnd):
         try:
-            _apply_one(child, hidden)
+            _apply_one(child, hidden, timeout_ms)
         except OSError:
             pass
 
@@ -193,7 +206,7 @@ def _check(result, what):
     return result
 
 
-def _set_remote(hwnd, affinity):
+def _set_remote(hwnd, affinity, timeout_ms=REMOTE_TIMEOUT_MS):
     if struct.calcsize("P") != 8:
         raise OSError("needs 64-bit Python")
 
@@ -238,7 +251,7 @@ def _set_remote(hwnd, affinity):
 
             try:
                 if kernel32.WaitForSingleObject(
-                        thread, REMOTE_TIMEOUT_MS) != WAIT_OBJECT_0:
+                        thread, timeout_ms) != WAIT_OBJECT_0:
                     # Still running: freeing its code would crash ChatGPT.
                     free_memory = False
                     raise OSError("target app did not respond")
