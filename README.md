@@ -70,8 +70,14 @@ cd chatgpt-audio-controller
 ### 2. Install Python (only for running from source or building the EXE)
 
 ```powershell
-winget install --id Python.Python.3.12 --exact
+winget install --id Python.Python.3.11 --exact
 ```
+
+**Use Python 3.11 (or 3.12).** Python 3.13 removed the `audioop` module
+that the audio bridge uses, so it will not run there. On some bleeding-edge
+Windows Insider builds, a PyInstaller EXE built with 3.12 can fail at
+startup with `ImportError: DLL load failed while importing _tkinter`; if
+you hit that, build with **3.11**, which is not affected.
 
 ### 3. Install VB-CABLE
 
@@ -154,7 +160,8 @@ These work from any application:
 | Ctrl + Shift + Space | Show / hide ChatGPT |
 | Ctrl + Shift + G | Ghost (click-through) mode on / off |
 | Ctrl + Shift + H | Hide from screen share on / off (the shield) |
-| Ctrl + Shift + C | Bring the controller window to the front |
+| Ctrl + Shift + M | Minimize / restore the controller (same as the window's minimize button) |
+| Ctrl + Shift + C | Bring the controller window to the front (also restores it after the minimize button) |
 | Ctrl + Shift + X | Panic: shield and hide everything instantly |
 | Ctrl + Shift + F12 | Restore audio and window settings, then exit |
 
@@ -168,22 +175,29 @@ typed into other apps while shortcuts are enabled.
 | Key | Action |
 |---|---|
 | Numpad 1 | Mic on / off + send. First press starts ChatGPT dictation (mic on); press again to stop the mic and automatically send the dictated text (no separate Numpad 0 needed) |
-| Numpad 3 | Paste the clipboard into ChatGPT |
-| Numpad 4 | Capture the screen and send it to ChatGPT (pastes, waits for the upload, presses Enter) |
-| Numpad 5 | Send the text selected in the current app to ChatGPT (pasted, not sent, so you can add a question) |
-| Numpad 6 | Toggle click-through: turns ghost mode on and drops the cursor into ChatGPT's box so you can type through it; press again to turn it off. The other shortcuts keep working in either state |
+| Numpad 2 | Capture the screen and send it to ChatGPT. The mic is turned off first, then the shot is pasted, the upload is waited for, Enter is pressed, and the mic is turned back on |
+| Numpad 3 | Toggle click-through: turns ghost mode on and drops the cursor into ChatGPT's box so you can type through it; press again to turn it off. The other shortcuts keep working in either state |
 | Numpad 0 | Press Enter in ChatGPT |
 
 With "Mic on after send" on (the default), dictation starts again after
-a message is sent (Numpad 1, Numpad 0 or Numpad 4), as soon as ChatGPT
+a message is sent (Numpad 1, Numpad 0 or Numpad 2), as soon as ChatGPT
 allows it - so you can keep talking hands-free.
 
-Numpad 5 copies the selection with Ctrl+C (Ctrl+Insert in terminals,
-where Ctrl+C would stop the running command).
+Numpad 2 turns the mic off before it does anything else (ChatGPT will not
+accept an image while it is recording), then captures, uploads and sends
+the screenshot, and finally turns the mic back on (when "Mic on after
+send" is on).
 
 To capture the screen to the clipboard without sending it, use the
-**Capture + Copy** button in the controller (then Numpad 3 to paste it
-into ChatGPT, or Numpad 4 to capture and send in one step).
+**Capture + Copy** button in the controller; Numpad 2 captures and sends
+in one step.
+
+The app's own floating windows are left out of its screenshots: because
+the pinned ChatGPT window and the controller sit on top, every capture
+(the Capture + Copy button and Numpad 2) briefly excludes them so the
+shot shows the content *behind* them, not the assistant itself. This
+changes only what the capture sees, not your monitor, so there is no
+flicker, and your "Hide from screen share" setting is left untouched.
 
 ## No-numpad Mode (laptops without a numpad)
 
@@ -194,10 +208,8 @@ number row with Ctrl+Alt held:
 | Numpad key | No-numpad equivalent |
 |---|---|
 | Numpad 1 | Ctrl+Alt+1 |
+| Numpad 2 | Ctrl+Alt+2 |
 | Numpad 3 | Ctrl+Alt+3 |
-| Numpad 4 | Ctrl+Alt+4 |
-| Numpad 5 | Ctrl+Alt+5 |
-| Numpad 6 | Ctrl+Alt+6 |
 | Numpad 0 | Ctrl+Alt+0 |
 
 The fallbacks fire **only while both Ctrl and Alt are physically held**,
