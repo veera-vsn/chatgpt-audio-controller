@@ -1,5 +1,6 @@
 import ctypes
 import time
+from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 
@@ -45,6 +46,18 @@ DICTATION_STOP_SETTLE_S = 0.35
 # first screenshot is not dropped into a box still exiting dictation.
 DICTATION_OFF_TIMEOUT_S = 2.0
 DICTATION_OFF_POLL_S = 0.1
+
+# Scrolling the ChatGPT conversation. One key press (or button click) sends
+# this many mouse-wheel notches; positive scrolls up, negative down. The wheel
+# is injected with the cursor briefly over the ChatGPT window and put straight
+# back, so scrolling never leaves the pointer displaced and does not steal
+# focus from whatever app you are typing in.
+SCROLL_CLICKS = 3
+WHEEL_DELTA = 120
+MOUSEEVENTF_WHEEL = 0x0800
+# A point this far down the ChatGPT window: over the conversation, clear of
+# the message box at the bottom.
+SCROLL_POINT_FRACTION = 0.4
 
 # Per-window cap on excluding a window from a screenshot: short, so a busy
 # ChatGPT cannot freeze the UI while a capture is set up (normal case is
@@ -195,6 +208,48 @@ class ScreenshotPanel(ctk.CTkFrame):
 
     def capture(self):
         self.capture_and_copy()
+
+    # --------------------------------------------------
+    # Scroll the ChatGPT conversation (arrow keys / buttons)
+    # --------------------------------------------------
+
+    def scroll_chatgpt(self, direction):
+        """Scroll the pinned ChatGPT conversation up (direction > 0) or down
+        (direction < 0).
+
+        A mouse-wheel notch is injected with the cursor placed over the
+        ChatGPT window for just that instant, then the cursor is returned to
+        where it was. This scrolls ChatGPT even while it is in the background
+        (Windows' "scroll inactive windows on hover" routes the wheel to the
+        window under the pointer), so focus stays on whatever app you are
+        using - nothing is typed and no window is activated."""
+        hwnd = self.find_chatgpt()
+
+        if not hwnd:
+            self.set_status(
+                "Pin ChatGPT first (Ctrl+Shift+Space)", "#EF4444")
+            return
+
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
+            self.set_status("Could not scroll ChatGPT", "#EF4444")
+            return
+
+        # Remember the cursor so we can put it straight back.
+        origin = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(origin))
+
+        x = (rect.left + rect.right) // 2
+        y = rect.top + int((rect.bottom - rect.top) * SCROLL_POINT_FRACTION)
+        amount = WHEEL_DELTA * SCROLL_CLICKS * (1 if direction > 0 else -1)
+
+        try:
+            user32.SetCursorPos(x, y)
+            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, amount, 0)
+            self.set_status(
+                "Scrolled up" if direction > 0 else "Scrolled down")
+        finally:
+            user32.SetCursorPos(origin.x, origin.y)
 
     # --------------------------------------------------
     # Keys sent to ChatGPT, whichever app has focus
