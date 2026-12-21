@@ -299,6 +299,31 @@ class AudioController(ctk.CTk):
             before=self.screenshot_panel.status
         )
 
+        # Scroll ChatGPT: the switch lets the Up / Down arrow keys scroll the
+        # pinned ChatGPT conversation from any app; the buttons scroll on click.
+        scroll_row = ctk.CTkFrame(
+            self.screenshot_panel, fg_color="transparent")
+        scroll_row.pack(
+            fill="x", pady=(4, 0), before=self.screenshot_panel.status)
+
+        self.scroll_switch = ctk.CTkSwitch(
+            scroll_row,
+            text="Scroll ChatGPT (\u2191 \u2193)",
+            command=self.toggle_scroll
+        )
+        self.scroll_switch.pack(side="left")
+
+        ctk.CTkButton(
+            scroll_row, text="\u25B2", width=34, fg_color="#374151",
+            hover_color="#4B5563",
+            command=lambda: self.screenshot_panel.scroll_chatgpt(1)
+        ).pack(side="right", padx=(6, 0))
+        ctk.CTkButton(
+            scroll_row, text="\u25BC", width=34, fg_color="#374151",
+            hover_color="#4B5563",
+            command=lambda: self.screenshot_panel.scroll_chatgpt(-1)
+        ).pack(side="right")
+
         # Start and Restore side by side to save vertical space.
         buttons = ctk.CTkFrame(self.content, fg_color="transparent")
         buttons.pack(fill="x", padx=25, pady=(6, 0))
@@ -762,9 +787,11 @@ class AudioController(ctk.CTk):
             self.destroy()
 
         elif self.closing:
-            # Close was cancelled; close_app() already disabled shortcuts.
+            # Close was cancelled; close_app() already stopped the shortcut
+            # hook (numpad + scroll), so clear both switches to match.
             self.closing = False
             self.shortcut_switch.deselect()
+            self.scroll_switch.deselect()
 
     # --------------------------------------------------
     # Update GUI
@@ -857,6 +884,14 @@ class AudioController(ctk.CTk):
         else:
             self.shortcuts.disable()
 
+    def toggle_scroll(self, save=True):
+        # Arrow-key scrolling of ChatGPT. Independent of the numpad shortcuts:
+        # set_scroll keeps the keyboard hook up on its own while this is on.
+        self.shortcuts.set_scroll(bool(self.scroll_switch.get()))
+
+        if save:
+            self.save_window_settings()
+
     def toggle_no_numpad(self, save=True):
         self.shortcuts.set_no_numpad(bool(self.no_numpad_switch.get()))
 
@@ -900,10 +935,18 @@ class AudioController(ctk.CTk):
 
         self.toggle_no_numpad(save=False)
 
+        if self.ui_settings.get("scroll", False):
+            self.scroll_switch.select()
+        else:
+            self.scroll_switch.deselect()
+
+        self.toggle_scroll(save=False)
+
     def save_window_settings(self):
         self.ui_settings["opacity"] = self.window_manager.opacity
         self.ui_settings["mic_after_send"] = bool(self.mic_switch.get())
         self.ui_settings["no_numpad"] = bool(self.no_numpad_switch.get())
+        self.ui_settings["scroll"] = bool(self.scroll_switch.get())
         save_ui_settings(self.ui_settings)
 
     def change_opacity(self, value, save=True):
@@ -1178,7 +1221,7 @@ class AudioController(ctk.CTk):
         if self.closing:
             return
 
-        self.shortcuts.disable()
+        self.shortcuts.stop_all()
 
         if not self.profile_changed and not (
             self.worker and self.worker.is_alive()

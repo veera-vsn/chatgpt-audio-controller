@@ -15,6 +15,8 @@ screen shares.
 - Persistent device preferences (V1.1)
 - Numpad shortcuts that act on ChatGPT from any app
 - **No-numpad mode**: Ctrl+Alt+number fallbacks for laptops with no numpad
+- **Scroll ChatGPT**: Up / Down arrow keys scroll the conversation from any
+  app (no mouse, no focus change)
 - ChatGPT window manager: keep ChatGPT always on top and out of the
   taskbar / Alt+Tab, with a global show / hide hotkey
 - Opacity slider and ghost (click-through) mode
@@ -191,6 +193,20 @@ send" is on).
 To capture the screen to the clipboard without sending it, use the
 **Capture + Copy** button in the controller; Numpad 2 captures and sends
 in one step.
+
+## Scroll ChatGPT (arrow keys)
+
+Turn on **"Scroll ChatGPT (↑ ↓)"** in the controller. While it is on, the
+**Up** and **Down** arrow keys scroll the pinned ChatGPT conversation from
+any app, so you can read earlier messages without clicking into the window
+or touching the mouse. The **▲ / ▼** buttons next to the switch do the same
+on a click, whether or not the switch is on.
+
+Scrolling never steals focus: it injects a mouse-wheel tick over the ChatGPT
+window and returns the cursor to where it was, so whatever you are typing in
+keeps focus. While the switch is on the arrow keys are reserved for ChatGPT
+(they do not reach the focused app), so turn it off when you need the arrows
+elsewhere.
 
 The app's own floating windows are left out of its screenshots: because
 the pinned ChatGPT window and the controller sit on top, every capture

@@ -60,6 +60,12 @@ FALLBACK_KEYS = {
     0x30: "enter",         # Ctrl+Alt+0
 }
 
+# Scroll mode: the real (extended) arrow keys scroll the ChatGPT conversation.
+# Only the extended arrows match here, so the numpad 2 / 8 keys (non-extended
+# with Num Lock off) are left to the other shortcuts / the focused app.
+VK_UP = 0x26
+VK_DOWN = 0x28
+
 
 def _match(bindings, vk, extended):
     for key_vk, needs_non_extended in bindings:
@@ -73,12 +79,19 @@ class ShortcutManager:
     def __init__(self, root, screenshot_panel):
         self.root = root
         self.panel = screenshot_panel
-        self.enabled = False
+        # Two independent gates. numpad: the numpad / Ctrl+Alt actions.
+        # scroll: arrow-key scrolling of ChatGPT. The keyboard hook runs
+        # while either is on.
+        self.numpad = False
+        self.scroll = False
+        self._running = False     # the low-level keyboard hook is installed
         self.listener = None
         self.enter_requested = Event()
         self.dictation_requested = Event()
         self.capture_send_requested = Event()
         self.type_requested = Event()
+        self.scroll_up_requested = Event()
+        self.scroll_down_requested = Event()
         self._held = set()  # ignore auto-repeat while a key is held down
         self.no_numpad = False  # also accept Ctrl+Alt+<digit> fallbacks
 
@@ -99,31 +112,82 @@ class ShortcutManager:
 
         self.root.after(50, self.process_events)
 
+    # --------------------------------------------------
+    # Enabling / disabling the two gates
+    # --------------------------------------------------
+
+    def enable(self):
+        """The "Numpad shortcuts" switch: turn the numpad / Ctrl+Alt actions
+        on."""
+        self.set_numpad(True)
+
+    def disable(self):
+        """Turn the numpad / Ctrl+Alt actions off (the hook stays up if scroll
+        mode still needs it)."""
+        self.set_numpad(False)
+
+    def set_numpad(self, enabled):
+        self.numpad = bool(enabled)
+        self._sync_listener()
+
+    def set_scroll(self, enabled):
+        """Turn arrow-key scrolling of ChatGPT on / off."""
+        self.scroll = bool(enabled)
+        self._sync_listener()
+
     def set_no_numpad(self, enabled):
         """Enable / disable the Ctrl+Alt+<number> fallback shortcuts."""
         self.no_numpad = bool(enabled)
         self._held.clear()
 
-    def _resolve_event(self, vk, extended):
-        """The Event for this key, or None. Numpad bindings are always live;
-        Ctrl+Alt+<digit> fallbacks only when no-numpad mode is on and the key
-        we already caught on its way down (so the matching key-up is also
-        suppressed), or Ctrl and Alt are both held right now."""
-        for bindings, event in self._numpad_map:
-            if _match(bindings, vk, extended):
-                return event
+    def stop_all(self):
+        """Turn both gates off and remove the hook (used on shutdown)."""
+        self.numpad = False
+        self.scroll = False
+        self._sync_listener()
 
-        if self.no_numpad and vk in FALLBACK_KEYS:
+    def _sync_listener(self):
+        if self.numpad or self.scroll:
+            self._start_listener()
+        else:
+            self._stop_listener()
+
+    # --------------------------------------------------
+    # Key resolution
+    # --------------------------------------------------
+
+    def _resolve_event(self, vk, extended):
+        """The Event for this key, or None. Numpad bindings resolve only while
+        numpad mode is on; the extended arrow keys only while scroll mode is
+        on; Ctrl+Alt+<digit> fallbacks only in numpad + no-numpad mode and
+        when the key was caught on its way down (so the matching key-up is also
+        suppressed) or Ctrl and Alt are both held right now."""
+        if self.numpad:
+            for bindings, event in self._numpad_map:
+                if _match(bindings, vk, extended):
+                    return event
+
+        if self.scroll and extended:
+            if vk == VK_UP:
+                return self.scroll_up_requested
+            if vk == VK_DOWN:
+                return self.scroll_down_requested
+
+        if self.numpad and self.no_numpad and vk in FALLBACK_KEYS:
             if vk in self._held or (_mod_down(VK_CONTROL) and _mod_down(VK_MENU)):
                 return self._events[FALLBACK_KEYS[vk]]
 
         return None
 
-    def enable(self):
-        if self.enabled:
+    # --------------------------------------------------
+    # The low-level keyboard hook
+    # --------------------------------------------------
+
+    def _start_listener(self):
+        if self._running:
             return
 
-        self.enabled = True
+        self._running = True
         self._held.clear()
 
         listener = None
@@ -134,7 +198,7 @@ class ShortcutManager:
                 print(f"msg=0x{msg:04X} vk=0x{data.vkCode:02X} "
                       f"flags=0x{data.flags:02X}")
 
-            if not self.enabled or data.flags & LLKHF_INJECTED:
+            if not self._running or data.flags & LLKHF_INJECTED:
                 return True  # ignore keys we synthesise (our own Ctrl+V / Enter)
 
             vk = data.vkCode
@@ -152,7 +216,7 @@ class ShortcutManager:
             else:
                 self._held.discard(vk)
 
-            # Stop the key reaching the focused app (no stray digits).
+            # Stop the key reaching the focused app (no stray digits / arrows).
             # suppress_event() raises internally, so it must be the last call.
             listener.suppress_event()
 
@@ -160,8 +224,22 @@ class ShortcutManager:
         self.listener = listener
         listener.start()
 
+    def _stop_listener(self):
+        self._running = False
+        self.enter_requested.clear()
+        self.dictation_requested.clear()
+        self.capture_send_requested.clear()
+        self.type_requested.clear()
+        self.scroll_up_requested.clear()
+        self.scroll_down_requested.clear()
+        self._held.clear()
+
+        if self.listener:
+            self.listener.stop()
+            self.listener = None
+
     def process_events(self):
-        if self.enabled:
+        if self._running:
             if self.dictation_requested.is_set():
                 self.dictation_requested.clear()
                 self.panel.toggle_dictation()
@@ -178,16 +256,12 @@ class ShortcutManager:
                 self.type_requested.clear()
                 self.panel.toggle_type_through()
 
+            if self.scroll_up_requested.is_set():
+                self.scroll_up_requested.clear()
+                self.panel.scroll_chatgpt(1)
+
+            if self.scroll_down_requested.is_set():
+                self.scroll_down_requested.clear()
+                self.panel.scroll_chatgpt(-1)
+
         self.root.after(50, self.process_events)
-
-    def disable(self):
-        self.enabled = False
-        self.enter_requested.clear()
-        self.dictation_requested.clear()
-        self.capture_send_requested.clear()
-        self.type_requested.clear()
-        self._held.clear()
-
-        if self.listener:
-            self.listener.stop()
-            self.listener = None
