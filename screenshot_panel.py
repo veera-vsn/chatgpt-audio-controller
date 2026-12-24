@@ -119,6 +119,9 @@ class ScreenshotPanel(ctk.CTkFrame):
         # Start dictation again after Numpad 0 / Numpad 2 send a message.
         # Set by the controller's "Mic on after send" switch.
         self.mic_after_send = True
+        # Wheel notches sent per scroll key press / button click. Set by the
+        # controller's "Scroll speed" slider.
+        self.scroll_clicks = SCROLL_CLICKS
 
         self.capture_button = ctk.CTkButton(
             self,
@@ -241,7 +244,8 @@ class ScreenshotPanel(ctk.CTkFrame):
 
         x = (rect.left + rect.right) // 2
         y = rect.top + int((rect.bottom - rect.top) * SCROLL_POINT_FRACTION)
-        amount = WHEEL_DELTA * SCROLL_CLICKS * (1 if direction > 0 else -1)
+        clicks = max(1, int(self.scroll_clicks))
+        amount = WHEEL_DELTA * clicks * (1 if direction > 0 else -1)
 
         try:
             user32.SetCursorPos(x, y)

@@ -2,6 +2,7 @@
 import audioop
 import customtkinter as ctk
 import pyaudiowpatch as pyaudio
+import sys
 import threading
 import time
 import json
@@ -21,6 +22,7 @@ from window_manager import (
 )
 import capture_shield
 import screenshare_detector
+from tray_icon import TrayIcon
 
 
 ctk.set_appearance_mode("dark")
@@ -49,6 +51,60 @@ CONFIG_FILE = CONFIG_DIR / "audio_settings.json"
 # Opacity and "mic on after send", remembered between runs. Ghost mode is
 # not: it always starts off, so ChatGPT is never unexpectedly unclickable.
 UI_SETTINGS_FILE = CONFIG_DIR / "ui_settings.json"
+
+
+# "Start with Windows": a value under the current user's Run key, so the
+# controller launches at sign-in. Stored per-user (no admin rights needed).
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_VALUE = "ChatGPTController"
+
+
+def _run_at_login_command():
+    """The command Windows should run at login: the frozen EXE, or (in
+    development) pythonw running this script."""
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+
+    script = Path(__file__).resolve()
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    runner = pyw if pyw.exists() else Path(sys.executable)
+    return f'"{runner}" "{script}"'
+
+
+def get_run_at_login():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            winreg.QueryValueEx(key, RUN_VALUE)
+            return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def set_run_at_login(enabled):
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            if enabled:
+                winreg.SetValueEx(
+                    key, RUN_VALUE, 0, winreg.REG_SZ, _run_at_login_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, RUN_VALUE)
+                except FileNotFoundError:
+                    pass
+        return True
+    except OSError:
+        return False
+
+
+def _valid_geometry(value):
+    """A Tk geometry string like '440x600+120+80' (size, optional position)."""
+    if not isinstance(value, str):
+        return False
+
+    import re
+    return bool(re.fullmatch(r"\d+x\d+([+-]-?\d+[+-]-?\d+)?", value))
 
 
 def load_ui_settings():
@@ -134,6 +190,9 @@ class AudioController(ctk.CTk):
         self.shield_auto = False   # shield was turned on by auto-hide, not by hand
         self.panicked = False      # panic key has hidden everything
         self.minimized = False     # minimize button / Ctrl+Shift+M has hidden it
+        self.mix_mic = False       # share the physical mic together with system audio
+        self.start_minimized = False  # launch hidden to the tray
+        self.mic_name = None       # friendly name of the mic to mix in
 
         self.window_manager = WindowManager()
         self.hotkeys = GlobalHotkeys({
@@ -156,6 +215,10 @@ class AudioController(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self.close_app)
         self.load_window_settings()
         self.after(0, self.apply_own_window_chrome)
+
+        # Tray icon: keeps the controller reachable even without the hotkeys.
+        self.tray = TrayIcon(self)
+        self.tray.start()
 
         # On by default, like the standalone window manager was.
         self.window_switch.select()
@@ -255,6 +318,15 @@ class AudioController(ctk.CTk):
 
         self.meter.set(0)
 
+        # Share the physical mic together with the system audio, so ChatGPT
+        # hears both your voice and what is playing at the same time.
+        self.mix_switch = ctk.CTkSwitch(
+            frame,
+            text="Share my mic too (voice + system audio)",
+            command=self.toggle_mix
+        )
+        self.mix_switch.pack(pady=(0, 10))
+
         self.screenshot_panel = ScreenshotPanel(
             self.content, self.window_manager.find_chatgpt,
             apply_ghost=self.apply_ghost,
@@ -323,6 +395,24 @@ class AudioController(ctk.CTk):
             hover_color="#4B5563",
             command=lambda: self.screenshot_panel.scroll_chatgpt(-1)
         ).pack(side="right")
+
+        # How far each scroll press / click moves (wheel notches).
+        speed_row = ctk.CTkFrame(
+            self.screenshot_panel, fg_color="transparent")
+        speed_row.pack(
+            fill="x", pady=(2, 0), before=self.screenshot_panel.status)
+        ctk.CTkLabel(
+            speed_row, text="Scroll speed", text_color="#9CA3AF"
+        ).pack(side="left")
+        self.scroll_speed_label = ctk.CTkLabel(
+            speed_row, text="3", width=20, text_color="#9CA3AF")
+        self.scroll_speed_label.pack(side="right")
+        self.scroll_speed_slider = ctk.CTkSlider(
+            speed_row, from_=1, to=8, number_of_steps=7,
+            command=self.change_scroll_speed)
+        self.scroll_speed_slider.pack(
+            side="right", fill="x", expand=True, padx=8)
+        self.scroll_speed_slider.set(3)
 
         # Start and Restore side by side to save vertical space.
         buttons = ctk.CTkFrame(self.content, fg_color="transparent")
@@ -432,6 +522,27 @@ class AudioController(ctk.CTk):
         self.window_status.configure(wraplength=400, justify="left")
         self.window_status.grid(row=3, column=0, columnspan=3, padx=15, pady=(0, 8), sticky="w")
 
+        # Startup options: launch at login, and start hidden to the tray.
+        startup_frame = ctk.CTkFrame(
+            self.content, fg_color="#20232B", corner_radius=14)
+        startup_frame.pack(fill="x", padx=25, pady=(8, 0))
+
+        self.run_at_login_switch = ctk.CTkSwitch(
+            startup_frame,
+            text="Start with Windows",
+            command=self.toggle_run_at_login
+        )
+        self.run_at_login_switch.grid(
+            row=0, column=0, padx=(15, 8), pady=10, sticky="w")
+
+        self.start_min_switch = ctk.CTkSwitch(
+            startup_frame,
+            text="Start minimized (to tray)",
+            command=self.toggle_start_minimized
+        )
+        self.start_min_switch.grid(
+            row=0, column=1, padx=(8, 15), pady=10, sticky="e")
+
     # --------------------------------------------------
     # Windows audio configuration
     # --------------------------------------------------
@@ -481,6 +592,13 @@ class AudioController(ctk.CTk):
                           if endpoint == selected["cable_id"])
         if "16ch" in cable_name.lower() or "vb-audio virtual cable" not in cable_name.lower():
             raise RuntimeError("Select standard VB-CABLE Output.")
+        # Friendly name of the chosen mic (minus the " [id]" suffix the menu
+        # adds), so the worker can match it to a WASAPI input device when
+        # mixing the mic into the shared audio. Done here, on the UI thread,
+        # to keep pycaw/COM off the worker thread.
+        mic_label = next((name for name, endpoint in microphones.items()
+                          if endpoint == selected["mic_id"]), None)
+        self.mic_name = mic_label.rsplit(" [", 1)[0] if mic_label else None
         self.selected = selected
         self.backup_devices()
         self.profile_changed = True
@@ -589,6 +707,33 @@ class AudioController(ctk.CTk):
         # resamples between the two formats instead.
         return source, targets[0]
 
+    def find_mic(self, p):
+        """The WASAPI input device for the mic chosen in the UI, so it can be
+        mixed into the shared audio. Matched on the friendly name captured in
+        configure_sharing, with the WASAPI default input device as a fallback.
+        Raises if nothing usable is found."""
+        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+        want = (self.mic_name or "").lower()
+
+        match = None
+        for i in range(p.get_device_count()):
+            device = p.get_device_info_by_index(i)
+            if device["hostApi"] != wasapi["index"]:
+                continue
+            if device["maxInputChannels"] < 1 or device.get("isLoopbackDevice"):
+                continue
+            if want and want in device["name"].lower():
+                match = device
+                break
+
+        if match is None:
+            index = wasapi.get("defaultInputDevice", -1)
+            if index is None or index < 0:
+                raise RuntimeError("No microphone available to mix")
+            match = p.get_device_info_by_index(index)
+
+        return match
+
     # --------------------------------------------------
     # Start audio sharing
     # --------------------------------------------------
@@ -641,6 +786,7 @@ class AudioController(ctk.CTk):
         p = None
         source = None
         target = None
+        mic = None
 
         try:
 
@@ -661,7 +807,7 @@ class AudioController(ctk.CTk):
                 out_channels = in_channels
 
             resample = in_rate != out_rate or in_channels != out_channels
-            ratecv_state = None
+            sys_state = None
 
             source = p.open(
                 format=pyaudio.paInt16,
@@ -685,9 +831,111 @@ class AudioController(ctk.CTk):
             # latency cannot grow without bound over a long call.
             max_backlog = max(CHUNK * 2, int(in_rate * MAX_BACKLOG_S))
 
+            # Mic to mix in on demand. Resolved once; the stream is opened and
+            # closed as the "Share my mic too" switch is toggled. Only mono /
+            # stereo mics into a mono / stereo cable can be mixed (audioop
+            # limit); anything else falls back to system-audio only.
+            mic_info = None
+            if out_channels in (1, 2):
+                try:
+                    candidate = self.find_mic(p)
+                    if int(candidate["maxInputChannels"]) in (1, 2):
+                        mic_info = candidate
+                except Exception:
+                    mic_info = None
+
+            mic_rate = int(round(mic_info["defaultSampleRate"])) if mic_info else 0
+            mic_channels = int(mic_info["maxInputChannels"]) if mic_info else 0
+            mic_state = None
+            mic_failed = False
+
+            def to_out(data, channels, rate, state):
+                """Resample / re-channel a fragment to the cable's format."""
+                if rate != out_rate:
+                    data, state = audioop.ratecv(
+                        data, 2, channels, rate, out_rate, state)
+                if channels == 2 and out_channels == 1:
+                    data = audioop.tomono(data, 2, 0.5, 0.5)
+                elif channels == 1 and out_channels == 2:
+                    data = audioop.tostereo(data, 2, 1, 1)
+                return data, state
+
+            def fit(data, length):
+                """Pad / trim a fragment so two streams can be added together."""
+                if len(data) > length:
+                    return data[:length]
+                if len(data) < length:
+                    return data + b"\x00" * (length - len(data))
+                return data
+
             self.status = "Audio Sharing Active"
 
             while not self.stop_event.is_set():
+
+                want_mic = self.mix_mic and mic_info is not None and not mic_failed
+
+                # Open / close the mic stream to match the switch.
+                if want_mic and mic is None:
+                    try:
+                        mic = p.open(
+                            format=pyaudio.paInt16,
+                            channels=mic_channels,
+                            rate=mic_rate,
+                            input=True,
+                            input_device_index=mic_info["index"],
+                            frames_per_buffer=CHUNK
+                        )
+                        mic_state = None
+                    except Exception:
+                        mic_failed = True
+                        mic = None
+                        self.status = (
+                            "Mic mixing unavailable; sharing system audio")
+                elif not want_mic and mic is not None:
+                    try:
+                        mic.stop_stream()
+                        mic.close()
+                    except Exception:
+                        pass
+                    mic = None
+
+                if mic is not None:
+                    # The mic always produces data, so it drives the cadence.
+                    # System audio is read opportunistically and mixed in; when
+                    # nothing is playing, the voice goes through on its own.
+                    mic_backlog = max(CHUNK * 2, int(mic_rate * MAX_BACKLOG_S))
+                    mic_avail = mic.get_read_available()
+
+                    if mic_avail < CHUNK:
+                        time.sleep(0.003)
+                        continue
+
+                    if mic_avail > mic_backlog:
+                        mic.read(mic_avail - CHUNK, exception_on_overflow=False)
+
+                    mic_data = mic.read(CHUNK, exception_on_overflow=False)
+                    mic_out, mic_state = to_out(
+                        mic_data, mic_channels, mic_rate, mic_state)
+
+                    sys_avail = source.get_read_available()
+                    if sys_avail >= CHUNK:
+                        if sys_avail > max_backlog:
+                            source.read(
+                                sys_avail - CHUNK, exception_on_overflow=False)
+                        sys_data = source.read(
+                            CHUNK, exception_on_overflow=False)
+                        sys_out, sys_state = to_out(
+                            sys_data, in_channels, in_rate, sys_state)
+                        mixed = audioop.add(
+                            fit(sys_out, len(mic_out)), mic_out, 2)
+                    else:
+                        mixed = mic_out
+
+                    self.level = min(audioop.max(mixed, 2) / 32768, 1.0)
+                    target.write(mixed)
+                    continue
+
+                # System audio only (the original path).
 
                 # WASAPI loopback delivers no data while nothing is playing,
                 # so a blocking read() would hang and Restore/Close would
@@ -715,14 +963,8 @@ class AudioController(ctk.CTk):
                 self.level = min(audioop.max(data, 2) / 32768, 1.0)
 
                 if resample:
-                    if in_rate != out_rate:
-                        data, ratecv_state = audioop.ratecv(
-                            data, 2, in_channels, in_rate, out_rate,
-                            ratecv_state)
-                    if in_channels == 2 and out_channels == 1:
-                        data = audioop.tomono(data, 2, 0.5, 0.5)
-                    elif in_channels == 1 and out_channels == 2:
-                        data = audioop.tostereo(data, 2, 1, 1)
+                    data, sys_state = to_out(
+                        data, in_channels, in_rate, sys_state)
 
                 target.write(data)
 
@@ -732,7 +974,7 @@ class AudioController(ctk.CTk):
 
         finally:
 
-            for stream in (source, target):
+            for stream in (source, target, mic):
 
                 if stream is not None:
 
@@ -892,6 +1134,38 @@ class AudioController(ctk.CTk):
         if save:
             self.save_window_settings()
 
+    def change_scroll_speed(self, value, save=True):
+        clicks = max(1, int(round(float(value))))
+        self.screenshot_panel.scroll_clicks = clicks
+        self.scroll_speed_label.configure(text=str(clicks))
+
+        if save:
+            self.save_window_settings()
+
+    def toggle_mix(self, save=True):
+        # Live: the audio worker opens / closes the mic stream as this changes,
+        # so it takes effect mid-session without restarting sharing.
+        self.mix_mic = bool(self.mix_switch.get())
+
+        if save:
+            self.save_window_settings()
+
+    def toggle_run_at_login(self):
+        wanted = bool(self.run_at_login_switch.get())
+
+        if not set_run_at_login(wanted):
+            # Couldn't write the registry value: put the switch back.
+            if wanted:
+                self.run_at_login_switch.deselect()
+            else:
+                self.run_at_login_switch.select()
+
+    def toggle_start_minimized(self, save=True):
+        self.start_minimized = bool(self.start_min_switch.get())
+
+        if save:
+            self.save_window_settings()
+
     def toggle_no_numpad(self, save=True):
         self.shortcuts.set_no_numpad(bool(self.no_numpad_switch.get()))
 
@@ -913,6 +1187,10 @@ class AudioController(ctk.CTk):
             self.window_manager.stop()
 
     def load_window_settings(self):
+        geometry = self.ui_settings.get("geometry")
+        if _valid_geometry(geometry):
+            self.geometry(geometry)
+
         opacity = self.ui_settings.get("opacity", 100)
 
         if not isinstance(opacity, (int, float)):
@@ -942,11 +1220,41 @@ class AudioController(ctk.CTk):
 
         self.toggle_scroll(save=False)
 
+        clicks = self.ui_settings.get("scroll_clicks", 3)
+        if not isinstance(clicks, (int, float)):
+            clicks = 3
+        self.scroll_speed_slider.set(clicks)
+        self.change_scroll_speed(clicks, save=False)
+
+        if self.ui_settings.get("mix_mic", False):
+            self.mix_switch.select()
+        else:
+            self.mix_switch.deselect()
+
+        self.toggle_mix(save=False)
+
+        if self.ui_settings.get("start_minimized", False):
+            self.start_min_switch.select()
+        else:
+            self.start_min_switch.deselect()
+
+        self.toggle_start_minimized(save=False)
+
+        # "Start with Windows" reflects the actual Run-key state, not a
+        # saved flag (the user may have changed it outside the app).
+        if get_run_at_login():
+            self.run_at_login_switch.select()
+        else:
+            self.run_at_login_switch.deselect()
+
     def save_window_settings(self):
         self.ui_settings["opacity"] = self.window_manager.opacity
         self.ui_settings["mic_after_send"] = bool(self.mic_switch.get())
         self.ui_settings["no_numpad"] = bool(self.no_numpad_switch.get())
         self.ui_settings["scroll"] = bool(self.scroll_switch.get())
+        self.ui_settings["scroll_clicks"] = self.screenshot_panel.scroll_clicks
+        self.ui_settings["mix_mic"] = bool(self.mix_switch.get())
+        self.ui_settings["start_minimized"] = bool(self.start_min_switch.get())
         save_ui_settings(self.ui_settings)
 
     def change_opacity(self, value, save=True):
@@ -989,7 +1297,11 @@ class AudioController(ctk.CTk):
             self.withdraw()
             set_window_chrome(hwnd)
             set_topmost(hwnd, True)
-            self.deiconify()
+            if self.start_minimized:
+                # Stay hidden to the tray; restore via the tray or Ctrl+Shift+C.
+                self.minimized = True
+            else:
+                self.deiconify()
         except OSError:
             pass
 
@@ -1211,8 +1523,18 @@ class AudioController(ctk.CTk):
         self.opacity_slider.configure(state="normal")
 
     def destroy(self):
+        # Remember where the window is for next time (only when it is really
+        # placed on screen, so a withdrawn window does not save a stale spot).
+        try:
+            if self.state() == "normal":
+                self.ui_settings["geometry"] = self.geometry()
+                save_ui_settings(self.ui_settings)
+        except Exception:
+            pass
+
         # Put ChatGPT's window back and release the global hotkeys
         # whenever the app really closes.
+        self.tray.stop()
         self.window_manager.stop()
         self.hotkeys.stop()
         super().destroy()
@@ -1267,5 +1589,6 @@ if __name__ == "__main__":
     finally:
         # Safety net if the app dies without destroy(); the window state
         # file also lets the next run restore ChatGPT.
+        app.tray.stop()
         app.window_manager.stop()
         app.hotkeys.stop()

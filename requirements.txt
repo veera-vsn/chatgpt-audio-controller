@@ -8,3 +8,4 @@ pillow
 pywin32
 pynput
 psutil
+pystray
