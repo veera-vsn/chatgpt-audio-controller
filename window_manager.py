@@ -139,6 +139,20 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 PROCESS_EXE = "chatgpt.exe"
 
+# The controller runs in this same process, and its own executable is
+# "ChatGPT-Controller.exe" - which also contains "chatgpt". Remember our own
+# PID so a tolerant name match can never mistake our window for ChatGPT's.
+_OWN_PID = os.getpid()
+
+
+def _is_chatgpt_exe(name):
+    """True for ChatGPT's executable, tolerant of a rename such as
+    "ChatGPT.exe" -> "ChatGPT Desktop.exe". Never matches our own
+    "ChatGPT-Controller.exe"."""
+    name = (name or "").lower()
+    return "chatgpt" in name and "controller" not in name
+
+
 STATE_FILE = Path.home() / ".chatgpt-controller" / "window_state.json"
 
 
@@ -229,7 +243,8 @@ def is_chatgpt_window(hwnd, expected_pid):
         return False
 
     pid = window_pid(hwnd)
-    return pid == expected_pid and _process_exe(pid) == PROCESS_EXE
+    return (pid == expected_pid and pid != _OWN_PID
+            and _is_chatgpt_exe(_process_exe(pid)))
 
 
 def find_visible_chatgpt_window():
@@ -244,10 +259,13 @@ def find_visible_chatgpt_window():
 
         pid = window_pid(hwnd)
 
+        if pid == _OWN_PID:
+            return True  # our own controller window, never ChatGPT
+
         if pid not in exe_by_pid:
             exe_by_pid[pid] = _process_exe(pid)
 
-        if exe_by_pid[pid] != PROCESS_EXE:
+        if not _is_chatgpt_exe(exe_by_pid[pid]):
             return True
 
         found.append(hwnd)
@@ -361,6 +379,12 @@ def _text_field_focused(uia, module, pid):
         return False
 
 
+# Class name of ChatGPT's composer (a rich-text editor). Kept here so a UI
+# change is a one-line fix; if it stops matching, focus_message_box falls
+# back to the first edit field in the window.
+MESSAGE_BOX_CLASS = "ProseMirror"
+
+
 def focus_message_box(hwnd):
     """Puts the text cursor in ChatGPT's message box, unless a text field
     in ChatGPT already has it.
@@ -378,20 +402,24 @@ def focus_message_box(hwnd):
     if _text_field_focused(uia, module, pid):
         return True
 
-    condition = uia.CreateAndCondition(
+    any_edit = uia.CreatePropertyCondition(
+        module.UIA_ControlTypePropertyId,
+        module.UIA_EditControlTypeId)
+    # Prefer the known composer class; fall back to any edit field in the
+    # window if a UI update renamed or replaced it.
+    composer = uia.CreateAndCondition(
+        any_edit,
         uia.CreatePropertyCondition(
-            module.UIA_ControlTypePropertyId,
-            module.UIA_EditControlTypeId),
-        uia.CreatePropertyCondition(
-            module.UIA_ClassNamePropertyId, "ProseMirror"),
+            module.UIA_ClassNamePropertyId, MESSAGE_BOX_CLASS),
     )
 
     # Chromium builds its accessibility tree on first request, so the box
     # may not be found on the very first try.
     for _ in range(3):
         try:
-            box = uia.ElementFromHandle(hwnd).FindFirst(
-                module.TreeScope_Descendants, condition)
+            root = uia.ElementFromHandle(hwnd)
+            box = (root.FindFirst(module.TreeScope_Descendants, composer)
+                   or root.FindFirst(module.TreeScope_Descendants, any_edit))
 
             if box:
                 box.SetFocus()
@@ -408,16 +436,24 @@ def focus_message_box(hwnd):
     return False
 
 
+# Accessibility names (lower-case) of the "start dictation" control, which is
+# shown only while dictation is OFF. A tuple so a rename is a one-line fix.
+# It must NOT include the stop / submit controls shown WHILE dictating: mic-on
+# detection relies on this control being absent (state None) during dictation.
+DICTATE_NAMES = ("dictate", "start dictation", "dictation")
+
+
 def is_send_button(name):
-    # "Send prompt"; only present while the message box has content (when
-    # empty, ChatGPT shows "Start Voice" in its place).
+    # "Send prompt" / "Send message"; only present while the message box has
+    # content (when empty, ChatGPT shows "Start Voice" in its place). Matched
+    # by prefix so a label tweak still works; "send feedback" is excluded.
+    # If this ever stops matching, capture+send still fires via its grace
+    # timer, so a miss degrades rather than breaks.
     return name.startswith("send") and "feedback" not in name
 
 
 def is_dictate_button(name):
-    # Shown while dictation is off; replaced by stop / submit buttons while
-    # dictating.
-    return name == "dictate"
+    return name in DICTATE_NAMES
 
 
 def send_button_state(hwnd):
