@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Anti-Screenshot Test Page</title>
+<style>
+  /* Common web "anti-screenshot" trick #1: refuse to print. */
+  @media print { html, body { display: none !important; } }
+
+  :root { color-scheme: dark; }
+  * {
+    /* Trick #2: block text selection / copy. */
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  html, body {
+    margin: 0;
+    height: 100%;
+    font-family: "Segoe UI", system-ui, sans-serif;
+    background: radial-gradient(circle at 30% 20%, #1e3a8a, #0b1020 70%);
+    color: #f8fafc;
+    overflow: hidden;
+  }
+  .wrap {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 18px;
+    text-align: center;
+    padding: 24px;
+    box-sizing: border-box;
+  }
+  h1 { font-size: 40px; margin: 0; letter-spacing: 0.5px; }
+  .lock { font-size: 64px; }
+  .token {
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 34px;
+    font-weight: 700;
+    color: #22d3ee;
+    background: #0f172a;
+    border: 2px solid #22d3ee;
+    border-radius: 12px;
+    padding: 14px 26px;
+  }
+  .note { color: #cbd5e1; max-width: 680px; line-height: 1.5; font-size: 16px; }
+  .swatches { display: flex; gap: 14px; }
+  .swatch { width: 70px; height: 70px; border-radius: 10px; box-shadow: 0 4px 16px #0006; }
+  .clock { font-size: 20px; color: #fbbf24; font-family: Consolas, monospace; }
+
+  /* Trick #3: full-screen "blackout" overlay that we toggle on when the
+     page loses focus or PrintScreen is pressed. mss reads the framebuffer
+     directly, so it never actually goes away for an OS-level capture. */
+  #blackout {
+    position: fixed; inset: 0; background: #000;
+    display: none; align-items: center; justify-content: center;
+    color: #ef4444; font-size: 40px; font-weight: 700; z-index: 9999;
+  }
+  #blackout.on { display: flex; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="lock">🔒</div>
+    <h1>Anti-Screenshot Test Page</h1>
+    <div class="token" id="token">TOKEN-7F3A-9CD2</div>
+    <div class="clock" id="clock">--:--:--</div>
+    <div class="swatches">
+      <div class="swatch" style="background:#ef4444"></div>
+      <div class="swatch" style="background:#22c55e"></div>
+      <div class="swatch" style="background:#3b82f6"></div>
+      <div class="swatch" style="background:#eab308"></div>
+    </div>
+    <p class="note">
+      This page actively tries to block screenshots: it disables printing,
+      text selection and the right-click menu, traps the PrintScreen key,
+      and blacks itself out when it loses focus. If your captured image
+      still shows the token and the colour swatches above, the capture
+      works despite all of these web-level defences.
+    </p>
+  </div>
+
+  <div id="blackout">SCREENSHOTS DISABLED</div>
+
+  <script>
+    const blackout = document.getElementById("blackout");
+
+    // Trick #4: disable the right-click context menu.
+    document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // Trick #5: trap PrintScreen and flash the blackout overlay + try to
+    // wipe the clipboard (a very common client-side "protection").
+    document.addEventListener("keyup", (e) => {
+      if (e.key === "PrintScreen") {
+        blackout.classList.add("on");
+        try { navigator.clipboard.writeText(""); } catch (_) {}
+        setTimeout(() => blackout.classList.remove("on"), 1500);
+      }
+    });
+
+    // Trick #6: black out whenever the page is hidden or loses focus.
+    document.addEventListener("visibilitychange", () => {
+      blackout.classList.toggle("on", document.hidden);
+    });
+    window.addEventListener("blur", () => blackout.classList.add("on"));
+    window.addEventListener("focus", () => blackout.classList.remove("on"));
+
+    // Live clock so each capture is visibly fresh.
+    setInterval(() => {
+      document.getElementById("clock").textContent =
+        new Date().toLocaleTimeString();
+    }, 250);
+  </script>
+</body>
+</html>
