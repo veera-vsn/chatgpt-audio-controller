@@ -904,16 +904,34 @@ class AudioController(ctk.CTk):
                     # System audio is read opportunistically and mixed in; when
                     # nothing is playing, the voice goes through on its own.
                     mic_backlog = max(CHUNK * 2, int(mic_rate * MAX_BACKLOG_S))
-                    mic_avail = mic.get_read_available()
 
-                    if mic_avail < CHUNK:
-                        time.sleep(0.003)
+                    try:
+                        mic_avail = mic.get_read_available()
+
+                        if mic_avail < CHUNK:
+                            time.sleep(0.003)
+                            continue
+
+                        if mic_avail > mic_backlog:
+                            mic.read(
+                                mic_avail - CHUNK, exception_on_overflow=False)
+
+                        mic_data = mic.read(CHUNK, exception_on_overflow=False)
+                    except Exception:
+                        # A mic glitch (unplugged, format change) must not take
+                        # down system-audio sharing: drop the mic and keep
+                        # forwarding system audio only. Mixing stays off until
+                        # sharing is restarted.
+                        mic_failed = True
+                        try:
+                            mic.stop_stream()
+                            mic.close()
+                        except Exception:
+                            pass
+                        mic = None
+                        self.status = "Mic lost; sharing system audio only"
                         continue
 
-                    if mic_avail > mic_backlog:
-                        mic.read(mic_avail - CHUNK, exception_on_overflow=False)
-
-                    mic_data = mic.read(CHUNK, exception_on_overflow=False)
                     mic_out, mic_state = to_out(
                         mic_data, mic_channels, mic_rate, mic_state)
 

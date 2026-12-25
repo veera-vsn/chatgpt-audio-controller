@@ -233,6 +233,12 @@ class ScreenshotPanel(ctk.CTkFrame):
                 "Pin ChatGPT first (Ctrl+Shift+Space)", "#EF4444")
             return
 
+        # A minimized window reports an off-screen rect (around -32000), so a
+        # wheel aimed there would land nowhere. Skip until it is restored.
+        if user32.IsIconic(hwnd):
+            self.set_status("ChatGPT is minimized", "#F59E0B")
+            return
+
         rect = wintypes.RECT()
         if not user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(rect)):
             self.set_status("Could not scroll ChatGPT", "#EF4444")

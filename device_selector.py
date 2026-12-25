@@ -130,24 +130,26 @@ class DeviceSelector(ctk.CTkFrame):
                 or ["Not detected"]
             )
 
+            # Only fall back to the Windows default when there is no saved
+            # preference: get_default_device() is a COM call that can raise
+            # (e.g. no recording device), and querying it eagerly would fail
+            # the whole refresh even when a saved device is available.
+            speaker_pref = preferences.get("speaker_id")
+            if not speaker_pref:
+                speaker_pref = get_default_device(0)
+
             self.speaker_var.set(
-                find_selected_device(
-                    self.speakers,
-                    preferences.get(
-                        "speaker_id",
-                        get_default_device(0)
-                    )
-                ) or "Not detected"
+                find_selected_device(self.speakers, speaker_pref)
+                or "Not detected"
             )
 
+            mic_pref = preferences.get("mic_id")
+            if not mic_pref:
+                mic_pref = get_default_device(1, 2)
+
             self.mic_var.set(
-                find_selected_device(
-                    self.microphones,
-                    preferences.get(
-                        "mic_id",
-                        get_default_device(1, 2)
-                    )
-                ) or "Not detected"
+                find_selected_device(self.microphones, mic_pref)
+                or "Not detected"
             )
 
             self.cable_var.set(
