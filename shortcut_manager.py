@@ -1,4 +1,5 @@
 import ctypes
+import time
 from threading import Event
 
 from pynput import keyboard
@@ -94,6 +95,12 @@ class ShortcutManager:
         self.scroll_down_requested = Event()
         self._held = set()  # ignore auto-repeat while a key is held down
         self.no_numpad = False  # also accept Ctrl+Alt+<digit> fallbacks
+        # In scroll mode the arrow keys are only captured while ChatGPT is
+        # actually reachable; otherwise they pass through to the focused app.
+        # Checked on the GUI thread (cheap when ChatGPT is pinned) and cached,
+        # so the keyboard hook never does the lookup itself.
+        self._chatgpt_available = False
+        self._chatgpt_checked = 0.0
 
         # action name -> event, for the Ctrl+Alt fallback lookup
         self._events = {
@@ -167,7 +174,7 @@ class ShortcutManager:
                 if _match(bindings, vk, extended):
                     return event
 
-        if self.scroll and extended:
+        if self.scroll and extended and self._chatgpt_available:
             if vk == VK_UP:
                 return self.scroll_up_requested
             if vk == VK_DOWN:
@@ -238,8 +245,26 @@ class ShortcutManager:
             self.listener.stop()
             self.listener = None
 
+    def _refresh_chatgpt_available(self):
+        """Refresh the cached 'is ChatGPT reachable?' flag the hook reads to
+        decide whether to capture the arrow keys. Throttled; runs on the GUI
+        thread. find_chatgpt is cheap while ChatGPT is pinned (a handle check)
+        and only enumerates windows when it is not connected."""
+        now = time.monotonic()
+        if now - self._chatgpt_checked < 0.5:
+            return
+
+        self._chatgpt_checked = now
+        try:
+            self._chatgpt_available = bool(self.panel.find_chatgpt())
+        except Exception:
+            self._chatgpt_available = False
+
     def process_events(self):
         if self._running:
+            if self.scroll:
+                self._refresh_chatgpt_available()
+
             if self.dictation_requested.is_set():
                 self.dictation_requested.clear()
                 self.panel.toggle_dictation()
