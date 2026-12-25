@@ -23,6 +23,7 @@ from window_manager import (
 import capture_shield
 import screenshare_detector
 from tray_icon import TrayIcon
+from single_instance import SingleInstance, signal_existing_instance
 
 
 ctk.set_appearance_mode("dark")
@@ -171,8 +172,12 @@ def get_active_device_ids():
 
 class AudioController(ctk.CTk):
 
-    def __init__(self):
+    def __init__(self, single_instance=None):
         super().__init__()
+
+        # Lets a second launch bring this (possibly tray-hidden) window back
+        # to the front instead of being refused; update_ui polls its flag.
+        self.single_instance = single_instance
 
         self.title("ChatGPT Controller")
         self.geometry("440x600")
@@ -608,22 +613,18 @@ class AudioController(ctk.CTk):
             roles=ROLES
         )
 
-        # Virtual microphone for regular audio input.
+        # Make the virtual cable the default capture device for EVERY role -
+        # Console, Multimedia AND Communications. ChatGPT's voice mode opens
+        # the microphone as a communications device, so leaving the physical
+        # mic as the communications default let ChatGPT hear the real mic
+        # directly, bypassing the cable (voice went through even with "Share
+        # my mic too" off). Routing the cable to all roles means ChatGPT
+        # always reads the forwarded audio; the physical mic reaches it only
+        # when "Share my mic too" mixes it into the cable. The original
+        # defaults are restored from the backup when sharing stops.
         AudioUtilities.SetDefaultDevice(
             self.selected["cable_id"],
-            roles=[
-                ERole.eConsole,
-                ERole.eMultimedia
-            ]
-        )
-
-        # Physical microphone remains available
-        # as the communications microphone.
-        AudioUtilities.SetDefaultDevice(
-            self.selected["mic_id"],
-            roles=[
-                ERole.eCommunications
-            ]
+            roles=ROLES
         )
 
         # Stop Windows lowering the shared audio when ChatGPT opens the mic.
@@ -715,12 +716,20 @@ class AudioController(ctk.CTk):
         wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
         want = (self.mic_name or "").lower()
 
+        def is_cable(name):
+            # The cable is now the default capture device, so it must never be
+            # chosen as the mic to mix - that would feed the cable into itself.
+            low = name.lower()
+            return "vb-audio" in low or "cable" in low
+
         match = None
         for i in range(p.get_device_count()):
             device = p.get_device_info_by_index(i)
             if device["hostApi"] != wasapi["index"]:
                 continue
             if device["maxInputChannels"] < 1 or device.get("isLoopbackDevice"):
+                continue
+            if is_cable(device["name"]):
                 continue
             if want and want in device["name"].lower():
                 match = device
@@ -730,7 +739,13 @@ class AudioController(ctk.CTk):
             index = wasapi.get("defaultInputDevice", -1)
             if index is None or index < 0:
                 raise RuntimeError("No microphone available to mix")
-            match = p.get_device_info_by_index(index)
+
+            device = p.get_device_info_by_index(index)
+            if is_cable(device["name"]):
+                # Default input is the cable (we set it): no physical mic to
+                # fall back to, so mixing is unavailable rather than a loop.
+                raise RuntimeError("No physical microphone found to mix")
+            match = device
 
         return match
 
@@ -1064,6 +1079,12 @@ class AudioController(ctk.CTk):
         # while shortcuts switch focus around.
         if self.minimized and not self.panicked and self.winfo_viewable():
             self.withdraw()
+
+        # A second launch asked us to come back on screen (the controller
+        # hides to the tray, so re-launching is how users "reopen" it).
+        if self.single_instance and self.single_instance.show_requested.is_set():
+            self.single_instance.show_requested.clear()
+            self.bring_to_front()
 
         active = (
             self.worker is not None
@@ -1553,6 +1574,8 @@ class AudioController(ctk.CTk):
         # Put ChatGPT's window back and release the global hotkeys
         # whenever the app really closes.
         self.tray.stop()
+        if self.single_instance:
+            self.single_instance.close()
         self.window_manager.stop()
         self.hotkeys.stop()
         super().destroy()
@@ -1573,34 +1596,24 @@ class AudioController(ctk.CTk):
         self.restore_audio()
 
 
-def acquire_single_instance():
-    """Returns a mutex handle, or None if the controller is already running
-    (two copies would fight over the hotkeys, audio and ChatGPT window)."""
-    import ctypes
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.restype = ctypes.c_void_p
-    handle = kernel32.CreateMutexW(None, True, "Local\\ChatGPTControllerV2")
-
-    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-        return None
-
-    return handle
-
-
 if __name__ == "__main__":
 
-    instance_mutex = acquire_single_instance()
+    instance = SingleInstance()
 
-    if instance_mutex is None:
-        import tkinter.messagebox
-        tkinter.messagebox.showinfo(
-            "ChatGPT Controller",
-            "ChatGPT Controller is already running."
-        )
+    if instance.already_running:
+        # A copy is already running (two would fight over the hotkeys, audio
+        # and ChatGPT window). Ask it to come back on screen instead of just
+        # refusing; only fall back to a message if it isn't listening.
+        if not signal_existing_instance():
+            import tkinter.messagebox
+            tkinter.messagebox.showinfo(
+                "ChatGPT Controller",
+                "ChatGPT Controller is already running."
+            )
         raise SystemExit(0)
 
-    app = AudioController()
+    app = AudioController(single_instance=instance)
+    instance.start()
 
     try:
         app.mainloop()
@@ -1608,5 +1621,6 @@ if __name__ == "__main__":
         # Safety net if the app dies without destroy(); the window state
         # file also lets the next run restore ChatGPT.
         app.tray.stop()
+        instance.close()
         app.window_manager.stop()
         app.hotkeys.stop()
